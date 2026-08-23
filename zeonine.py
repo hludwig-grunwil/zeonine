@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 DISCORD_TOKEN = ""
-RULES_CHANNEL_ID = 
+RULES_CHANNEL_ID = 0
 
 AI_PROVIDER = "mistral"
 MISTRAL_API_KEY = ""
@@ -34,6 +34,9 @@ WARN_AUTO_BAN = 5
 
 DATA_DIR = "./.zeonine"
 TMP_DIR = os.path.join(DATA_DIR, "tmp")
+DELETED_DIR = os.path.join(TMP_DIR, "deleted")
+NO_CATEGORY_FOLDER = "_no_category"
+CATEGORY_FILE = "_category.ztslo"
 HACKBAN_FILE = os.path.join(DATA_DIR, "hackbans.json")
 WARNS_FILE = os.path.join(DATA_DIR, "warns.json")
 
@@ -45,9 +48,10 @@ SOFT_LOCKED_CHANNELS = set()
 SOFT_VOICE_CHANNELS = set()
 RECENT_DELETIONS = []
 
-DURATION_RE = re.compile(r"^(\d+)([sdm])$", re.IGNORECASE)
+DURATION_RE = re.compile(r"^(\d+)([sdmh])$", re.IGNORECASE)
 
 os.makedirs(TMP_DIR, exist_ok=True)
+os.makedirs(DELETED_DIR, exist_ok=True)
 
 intents = discord.Intents.default()
 intents.members = True
@@ -84,6 +88,8 @@ def parse_duration(text):
         return timedelta(seconds=value)
     if unit == "m":
         return timedelta(minutes=value)
+    if unit == "h":
+        return timedelta(hours=value)
     if unit == "d":
         return timedelta(days=value)
     return None
@@ -147,12 +153,39 @@ def sanitize_channel_name(name):
     return cleaned or "channel"
 
 
-def ztslo_path_for(name):
-    return os.path.join(TMP_DIR, f"{sanitize_channel_name(name)}.ztslo")
+def category_folder_name(category):
+    if category is None:
+        return NO_CATEGORY_FOLDER
+    cleaned = re.sub(r"[^a-zA-Z0-9_\-]", "-", str(category.name)).strip("-")
+    cleaned = cleaned or "unnamed"
+    return f"category-{cleaned}"
 
 
-def deleted_ztslo_path_for(name):
-    return os.path.join(TMP_DIR, f"deleted-{sanitize_channel_name(name)}.ztslo")
+def category_folder_from_name(name):
+    if not name:
+        return NO_CATEGORY_FOLDER
+    cleaned = re.sub(r"[^a-zA-Z0-9_\-]", "-", str(name)).strip("-")
+    cleaned = cleaned or "unnamed"
+    return f"category-{cleaned}"
+
+
+def ztslo_path_for(channel):
+    category = getattr(channel, "category", None)
+    return os.path.join(TMP_DIR, category_folder_name(category), f"{sanitize_channel_name(channel.name)}.ztslo")
+
+
+def category_ztslo_path_for(category):
+    return os.path.join(TMP_DIR, category_folder_name(category), CATEGORY_FILE)
+
+
+def deleted_ztslo_path_for(channel_name, category_name=None):
+    folder = category_folder_from_name(category_name)
+    return os.path.join(DELETED_DIR, folder, f"{sanitize_channel_name(channel_name)}.ztslo")
+
+
+def deleted_category_ztslo_path_for(category_name):
+    folder = category_folder_from_name(category_name)
+    return os.path.join(DELETED_DIR, folder, CATEGORY_FILE)
 
 
 def get_overwrites(channel):
@@ -200,10 +233,15 @@ def build_ztslo_content(channel):
         discord.ChannelType.news_thread,
     )
     is_announcement = ch_type == discord.ChannelType.news or ch_type == discord.ChannelType.news_thread
+    is_category = ch_type == discord.ChannelType.category
+    category = getattr(channel, "category", None)
+    category_name = category.name if category else ""
+    category_id = category.id if category else 0
     lines = [
         "zstlo.start",
         "}",
         f'define variable NAME as "{channel.name}"',
+        f'define variable ID as "{channel.id}"',
         f'define variable IS_PUBLIC as "{ztslo_bool(is_public)}"',
         f'define variable WHO_CAN_SEE as "{",".join(who_can_see) if who_can_see else " "}"',
         f'define variable IS_RULE_CHANNEL as "{ztslo_bool(channel.id == RULES_CHANNEL_ID)}"',
@@ -213,6 +251,9 @@ def build_ztslo_content(channel):
         f'define variable IS_SOFT_LOCKED as "{ztslo_bool(channel.id in SOFT_LOCKED_CHANNELS)}"',
         f'define variable IS_VOICE_CHAT as "{ztslo_bool(is_voice)}"',
         f'define variable IS_SOFT_VOICE_CHAT as "{ztslo_bool(channel.id in SOFT_VOICE_CHANNELS)}"',
+        f'define variable IS_CATEGORY as "{ztslo_bool(is_category)}"',
+        f'define variable CATEGORY_NAME as "{category_name}"',
+        f'define variable CATEGORY_ID as "{category_id}"',
         "}",
         "ztslo.end",
     ]
@@ -221,8 +262,20 @@ def build_ztslo_content(channel):
 
 def write_ztslo(channel):
     try:
-        with open(ztslo_path_for(channel.name), "w", encoding="utf-8") as f:
+        path = ztslo_path_for(channel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
             f.write(build_ztslo_content(channel))
+    except Exception:
+        pass
+
+
+def write_category_ztslo(category):
+    try:
+        path = category_ztslo_path_for(category)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(build_ztslo_content(category))
     except Exception:
         pass
 
@@ -641,12 +694,22 @@ async def restore_channel_from_info(guild, info):
     if "thread" in ch_type or (data.get("IS_THREAD_CHANNEL") == "true"):
         return None
     overwrites = rebuild_overwrites(guild, info.get("overwrites"))
+    is_category = info.get("is_category", False) or "category" in ch_type
+    if is_category:
+        existing = discord.utils.get(guild.categories, name=name)
+        if existing:
+            return existing
+        try:
+            return await guild.create_category(name=name, overwrites=overwrites)
+        except Exception:
+            return None
     category = None
+    category_name = info.get("category_name")
     if info.get("category_id"):
         category = guild.get_channel(info["category_id"])
+    if category is None and category_name:
+        category = discord.utils.get(guild.categories, name=category_name)
     try:
-        if "category" in ch_type:
-            return await guild.create_category(name=name, overwrites=overwrites)
         if "voice" in ch_type or "stage" in ch_type:
             return await guild.create_voice_channel(name=name, overwrites=overwrites, category=category)
         ctype = discord.ChannelType.news if ch_type == "news" else discord.ChannelType.text
@@ -702,7 +765,23 @@ async def notify_moderators(guild, title, description):
 async def run_antinuke(guild, deletions):
     restored = []
     failed = []
-    for info in deletions:
+    category_deletions = [d for d in deletions if d.get("is_category")]
+    channel_deletions = [d for d in deletions if not d.get("is_category")]
+    for info in category_deletions:
+        created = await restore_channel_from_info(guild, info)
+        if created is not None:
+            if isinstance(created, discord.CategoryChannel):
+                write_category_ztslo(created)
+            else:
+                write_ztslo(created)
+            try:
+                os.remove(info["path"])
+            except Exception:
+                pass
+            restored.append(created.name)
+        else:
+            failed.append(info["name"])
+    for info in channel_deletions:
         created = await restore_channel_from_info(guild, info)
         if created is not None:
             write_ztslo(created)
@@ -728,15 +807,25 @@ async def run_antinuke(guild, deletions):
 
 async def handle_channel_deletion(channel):
     name = channel.name
-    normal_path = ztslo_path_for(name)
-    deleted_path = deleted_ztslo_path_for(name)
+    is_category = channel.type == discord.ChannelType.category
+    if is_category:
+        category_name = name
+        normal_path = category_ztslo_path_for(channel)
+        deleted_path = deleted_category_ztslo_path_for(name)
+    else:
+        category = getattr(channel, "category", None)
+        category_name = category.name if category else None
+        normal_path = ztslo_path_for(channel)
+        deleted_path = deleted_ztslo_path_for(name, category_name)
     if os.path.isfile(normal_path):
         try:
+            os.makedirs(os.path.dirname(deleted_path), exist_ok=True)
             os.replace(normal_path, deleted_path)
         except Exception:
             pass
     else:
         try:
+            os.makedirs(os.path.dirname(deleted_path), exist_ok=True)
             with open(deleted_path, "w", encoding="utf-8") as f:
                 f.write(build_ztslo_content(channel))
         except Exception:
@@ -751,6 +840,8 @@ async def handle_channel_deletion(channel):
         "type": str(channel.type),
         "topic": getattr(channel, "topic", None),
         "category_id": getattr(channel, "category_id", None),
+        "category_name": category_name,
+        "is_category": is_category,
         "path": deleted_path,
         "time": time.time(),
         "deleter_id": deleter.id if deleter else None,
@@ -828,6 +919,7 @@ async def status_loop():
 async def on_ready():
     global HACKBANS, WARNS
     os.makedirs(TMP_DIR, exist_ok=True)
+    os.makedirs(DELETED_DIR, exist_ok=True)
     HACKBANS = load_json(HACKBAN_FILE, {})
     WARNS = load_json(WARNS_FILE, {})
     try:
@@ -838,7 +930,11 @@ async def on_ready():
         except Exception:
             pass
     for guild in bot.guilds:
+        for category in guild.categories:
+            write_category_ztslo(category)
         for channel in guild.channels:
+            if isinstance(channel, discord.CategoryChannel):
+                continue
             write_ztslo(channel)
         try:
             for thread in guild.threads:
@@ -859,18 +955,40 @@ async def on_ready():
 
 @bot.event
 async def on_guild_join(guild):
+    for category in guild.categories:
+        write_category_ztslo(category)
     for channel in guild.channels:
+        if isinstance(channel, discord.CategoryChannel):
+            continue
         write_ztslo(channel)
 
 
 @bot.event
 async def on_guild_channel_create(channel):
-    write_ztslo(channel)
+    if isinstance(channel, discord.CategoryChannel):
+        write_category_ztslo(channel)
+    else:
+        write_ztslo(channel)
 
 
 @bot.event
 async def on_guild_channel_update(before, after):
-    write_ztslo(after)
+    if isinstance(before, discord.CategoryChannel):
+        old_path = category_ztslo_path_for(before)
+    else:
+        old_path = ztslo_path_for(before)
+    if isinstance(after, discord.CategoryChannel):
+        new_path = category_ztslo_path_for(after)
+        write_category_ztslo(after)
+    else:
+        new_path = ztslo_path_for(after)
+        write_ztslo(after)
+    if old_path != new_path:
+        try:
+            if os.path.isfile(old_path):
+                os.remove(old_path)
+        except Exception:
+            pass
 
 
 @bot.event
@@ -885,7 +1003,15 @@ async def on_thread_create(thread):
 
 @bot.event
 async def on_thread_update(before, after):
+    old_path = ztslo_path_for(before)
+    new_path = ztslo_path_for(after)
     write_ztslo(after)
+    if old_path != new_path:
+        try:
+            if os.path.isfile(old_path):
+                os.remove(old_path)
+        except Exception:
+            pass
 
 
 @bot.event
@@ -934,6 +1060,13 @@ async def on_command_error(ctx, error):
     print(f"Zeonine command error: {error}")
 
 
+@bot.command(name="ping")
+async def ping_command(ctx):
+    latency = round(bot.latency * 1000)
+    embed = discord.Embed(title="Pong!", description=f"Gateway Latency: {latency}ms", color=discord.Color.green())
+    await ctx.send(embed=embed)
+
+
 @bot.command(name="mute")
 @commands.guild_only()
 @commands.has_permissions(moderate_members=True)
@@ -949,7 +1082,7 @@ async def mute_command(ctx, member: discord.Member, *, args: str = ""):
     if duration > MAX_TIMEOUT:
         duration = MAX_TIMEOUT
     if not reason:
-        await ctx.send(embed=error_embed("A reason is required. Usage: -mute <user> [duration s/m/d] <reason>"))
+        await ctx.send(embed=error_embed("A reason is required. Usage: -mute <user> [duration s/m/h/d] <reason>"))
         return
     until = datetime.now(timezone.utc) + duration
     details = {"Duration": format_duration(duration), "Until": f"<t:{int(until.timestamp())}:F>"}
@@ -1056,23 +1189,23 @@ async def warn_command(ctx, member: discord.Member, *, args: str = ""):
         return
     parts = args.split()
     if len(parts) < 3:
-        await ctx.send(embed=error_embed("Usage: -warn <user> <reason> <number> <duration s/m/d>"))
+        await ctx.send(embed=error_embed("Usage: -warn <user> <reason> <number> <duration s/m/h/d>"))
         return
     duration = parse_duration(parts[-1])
     if duration is None:
-        await ctx.send(embed=error_embed("Invalid duration. Use a number followed by s (seconds), m (minutes) or d (days), like 30m or 7d."))
+        await ctx.send(embed=error_embed("Invalid duration. Use a number followed by s (seconds), m (minutes), h (hours) or d (days), like 30m, 2h or 7d."))
         return
     try:
         amount = int(parts[-2])
     except ValueError:
-        await ctx.send(embed=error_embed("Invalid warning number. Usage: -warn <user> <reason> <number> <duration s/m/d>"))
+        await ctx.send(embed=error_embed("Invalid warning number. Usage: -warn <user> <reason> <number> <duration s/m/h/d>"))
         return
     if amount < 1:
         await ctx.send(embed=error_embed("The warning number must be at least 1."))
         return
     reason = " ".join(parts[:-2]).strip()
     if not reason:
-        await ctx.send(embed=error_embed("A reason is required. Usage: -warn <user> <reason> <number> <duration s/m/d>"))
+        await ctx.send(embed=error_embed("A reason is required. Usage: -warn <user> <reason> <number> <duration s/m/h/d>"))
         return
     details = {"Warnings": f"+{amount}", "Expires in": format_duration(duration)}
 
@@ -1344,21 +1477,36 @@ async def reloadrules_command(ctx):
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
 async def restore_command(ctx):
-    files = [f for f in os.listdir(TMP_DIR) if f.startswith("deleted-") and f.endswith(".ztslo")]
-    if not files:
+    if not os.path.isdir(DELETED_DIR):
+        await ctx.send(embed=error_embed("No deleted channel backups found."))
+        return
+    category_files = []
+    channel_files = []
+    for root, dirs, files in os.walk(DELETED_DIR):
+        for fname in files:
+            if not fname.endswith(".ztslo"):
+                continue
+            path = os.path.join(root, fname)
+            if fname == CATEGORY_FILE:
+                category_files.append(path)
+            else:
+                channel_files.append(path)
+    if not category_files and not channel_files:
         await ctx.send(embed=error_embed("No deleted channel backups found."))
         return
     restored = []
     failed = []
-    for fname in files:
-        path = os.path.join(TMP_DIR, fname)
+    for path in category_files:
         data = read_ztslo(path) or {}
-        if data.get("IS_THREAD_CHANNEL") == "true":
-            failed.append(f"{fname} (thread, cannot restore)")
+        name = data.get("NAME") or os.path.basename(os.path.dirname(path)).replace("category-", "")
+        existing = discord.utils.get(ctx.guild.categories, name=name)
+        if existing:
+            restored.append(f"{name} (already exists)")
+            try:
+                os.remove(path)
+            except Exception:
+                pass
             continue
-        name = data.get("NAME") or fname[len("deleted-"):-len(".ztslo")]
-        is_voice = data.get("IS_VOICE_CHAT") == "true"
-        is_announce = data.get("IS_ANNOUCEMENT_CHANNEL") == "true"
         is_public = data.get("IS_PUBLIC", "true") == "true"
         who = (data.get("WHO_CAN_SEE") or "").strip()
         overwrites = {}
@@ -1385,19 +1533,69 @@ async def restore_command(ctx):
                 except Exception:
                     continue
         try:
+            created = await ctx.guild.create_category(name=name, overwrites=overwrites)
+            write_category_ztslo(created)
+            os.remove(path)
+            restored.append(created.name)
+        except Exception:
+            failed.append(name)
+    for path in channel_files:
+        data = read_ztslo(path) or {}
+        if data.get("IS_THREAD_CHANNEL") == "true":
+            failed.append(f"{os.path.basename(path)} (thread, cannot restore)")
+            continue
+        name = data.get("NAME") or os.path.basename(path)[:-len(".ztslo")]
+        is_voice = data.get("IS_VOICE_CHAT") == "true"
+        is_announce = data.get("IS_ANNOUCEMENT_CHANNEL") == "true"
+        is_public = data.get("IS_PUBLIC", "true") == "true"
+        who = (data.get("WHO_CAN_SEE") or "").strip()
+        category_name = data.get("CATEGORY_NAME", "")
+        category = None
+        if category_name:
+            category = discord.utils.get(ctx.guild.categories, name=category_name)
+        overwrites = {}
+        if not is_public:
+            ow = discord.PermissionOverwrite()
+            ow.view_channel = False
+            overwrites[ctx.guild.default_role] = ow
+        if who and who != "@everyone":
+            for part in who.split(","):
+                part = part.strip()
+                try:
+                    if part.startswith("role:"):
+                        role = ctx.guild.get_role(int(part[5:]))
+                        if role:
+                            ow = discord.PermissionOverwrite()
+                            ow.view_channel = True
+                            overwrites[role] = ow
+                    elif part.startswith("user:"):
+                        target_member = ctx.guild.get_member(int(part[5:]))
+                        if target_member:
+                            ow = discord.PermissionOverwrite()
+                            ow.view_channel = True
+                            overwrites[target_member] = ow
+                except Exception:
+                    continue
+        try:
             if is_voice:
-                created = await ctx.guild.create_voice_channel(name=name, overwrites=overwrites)
+                created = await ctx.guild.create_voice_channel(name=name, overwrites=overwrites, category=category)
             else:
                 ctype = discord.ChannelType.news if is_announce else discord.ChannelType.text
                 try:
-                    created = await ctx.guild.create_text_channel(name=name, overwrites=overwrites, type=ctype)
+                    created = await ctx.guild.create_text_channel(name=name, overwrites=overwrites, category=category, type=ctype)
                 except Exception:
-                    created = await ctx.guild.create_text_channel(name=name, overwrites=overwrites)
+                    created = await ctx.guild.create_text_channel(name=name, overwrites=overwrites, category=category)
             write_ztslo(created)
             os.remove(path)
             restored.append(created.name)
         except Exception:
             failed.append(name)
+    for root, dirs, files in os.walk(DELETED_DIR, topdown=False):
+        try:
+            if not os.listdir(root):
+                os.rmdir(root)
+        except Exception:
+            pass
     embed = discord.Embed(title="Zeonine Restore", color=discord.Color.green())
     embed.add_field(name="Restored", value=", ".join(restored) if restored else "none", inline=False)
     embed.add_field(name="Failed", value=", ".join(failed) if failed else "none", inline=False)
@@ -1439,9 +1637,10 @@ async def aitest_command(ctx):
 @bot.command(name="help")
 async def help_command(ctx):
     embed = discord.Embed(title="Zeonine - Moderation Commands", color=discord.Color.blurple())
-    embed.add_field(name="-mute <user> [duration] <reason>", value="Timeouts a member. Duration: s/m/d, default 60m.", inline=False)
+    embed.add_field(name="-ping", value="Checks the bot latency.", inline=False)
+    embed.add_field(name="-mute <user> [duration] <reason>", value="Timeouts a member. Duration: s/m/h/d, default 60m.", inline=False)
     embed.add_field(name="-unmute <user>", value="Removes the timeout.", inline=False)
-    embed.add_field(name="-warn <user> <reason> <number> <duration>", value="Issues warnings that expire after the duration (s/m/d).", inline=False)
+    embed.add_field(name="-warn <user> <reason> <number> <duration>", value="Issues warnings that expire after the duration (s/m/h/d).", inline=False)
     embed.add_field(name="-warns <user>", value="Lists active warnings.", inline=False)
     embed.add_field(name="-clearwarns <user>", value="Removes all warnings.", inline=False)
     embed.add_field(name="-kick <user> <reason>", value="Kicks a member.", inline=False)
@@ -1456,7 +1655,7 @@ async def help_command(ctx):
     embed.add_field(name="-slowmode <seconds> [channel]", value="Sets slowmode.", inline=False)
     embed.add_field(name="-ruleschannel <channel_id>", value="Sets the rules channel used by the AI.", inline=False)
     embed.add_field(name="-reloadrules", value="Reloads the rules channel.", inline=False)
-    embed.add_field(name="-restore", value="Restores deleted channels from ztslo backups.", inline=False)
+    embed.add_field(name="-restore", value="Restores deleted channels and categories from ztslo backups.", inline=False)
     embed.add_field(name="-aistatus", value="Shows AI and daemon status.", inline=False)
     embed.add_field(name="-aitest", value="Tests the AI connection.", inline=False)
     await ctx.send(embed=embed)
