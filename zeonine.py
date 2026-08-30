@@ -5,6 +5,8 @@ import json
 import os
 import re
 import time
+import platform
+import subprocess
 from datetime import datetime, timedelta, timezone
 
 DISCORD_TOKEN = ""
@@ -38,10 +40,12 @@ DELETED_DIR = os.path.join(TMP_DIR, "deleted")
 NO_CATEGORY_FOLDER = "_no_category"
 CATEGORY_FILE = "_category.ztslo"
 HACKBAN_FILE = os.path.join(DATA_DIR, "hackbans.json")
+HACKBANS_SET_FILE = os.path.join(DATA_DIR, "hackbans_set.json")
 WARNS_FILE = os.path.join(DATA_DIR, "warns.json")
 
 RULES_TEXT = ""
 HACKBANS = {}
+HACKBANS_SET = set()
 WARNS = {}
 LOCKED_CHANNELS = set()
 SOFT_LOCKED_CHANNELS = set()
@@ -389,22 +393,39 @@ def extract_text_from_response(response):
     return None
 
 
+def _get_mistral_client():
+    try:
+        from mistralai import Mistral
+        return Mistral(api_key=MISTRAL_API_KEY)
+    except ImportError:
+        try:
+            from mistralai.client import Mistral
+            return Mistral(api_key=MISTRAL_API_KEY)
+        except ImportError as e:
+            raise ImportError("Could not import Mistral. Try running: pip install -U mistralai") from e
+
+
 def _ai_call_mistral_agent(system_prompt, user_prompt):
-    from mistralai.client import Mistral
-    client = Mistral(api_key=MISTRAL_API_KEY)
+    client = _get_mistral_client()
     combined = f"{system_prompt}\n\nUSER REQUEST:\n{user_prompt}"
-    response = client.beta.conversations.start(
-        agent_id=MISTRAL_AGENT_ID,
-        agent_version=MISTRAL_AGENT_VERSION,
-        inputs=[{"role": "user", "content": combined}],
-        store=False,
-    )
+    
+    try:
+        response = client.beta.conversations.start(
+            agent_id=MISTRAL_AGENT_ID,
+            agent_version=MISTRAL_AGENT_VERSION,
+            inputs=[{"role": "user", "content": combined}],
+            store=False,
+        )
+    except AttributeError:
+        response = client.agents.complete(
+            agent_id=MISTRAL_AGENT_ID,
+            messages=[{"role": "user", "content": combined}],
+        )
     return extract_text_from_response(response)
 
 
 def _ai_call_mistral_model(system_prompt, user_prompt):
-    from mistralai import Mistral
-    client = Mistral(api_key=MISTRAL_API_KEY)
+    client = _get_mistral_client()
     response = client.chat.complete(
         model="mistral-large-latest",
         messages=[
@@ -463,7 +484,8 @@ def _ai_call_sync(system_prompt, user_prompt):
         if MISTRAL_AGENT_ID:
             try:
                 return _ai_call_mistral_agent(system_prompt, user_prompt)
-            except Exception:
+            except Exception as agent_exc:
+                print(f"Mistral Agent failed, falling back to model: {agent_exc}")
                 return _ai_call_mistral_model(system_prompt, user_prompt)
         return _ai_call_mistral_model(system_prompt, user_prompt)
     if AI_PROVIDER == "openai":
@@ -477,10 +499,11 @@ def _ai_call_sync(system_prompt, user_prompt):
 
 async def ai_call(system_prompt, user_prompt):
     try:
-        return await asyncio.to_thread(_ai_call_sync, system_prompt, user_prompt)
+        res = await asyncio.to_thread(_ai_call_sync, system_prompt, user_prompt)
+        return res
     except Exception as exc:
         print(f"Zeonine AI error: {exc}")
-        return None
+        return f"ERROR: {exc}"
 
 
 def extract_json(text):
@@ -516,7 +539,7 @@ async def ai_review_reason(action, reason):
         "Respond with the JSON object only."
     )
     raw = await ai_call(system_prompt, user_prompt)
-    if raw is None:
+    if raw is None or (isinstance(raw, str) and raw.startswith("ERROR:")):
         return None
     data = extract_json(raw)
     if data is None:
@@ -880,7 +903,7 @@ async def warn_expiry_loop():
 
 
 @tasks.loop(minutes=5)
-async def hackban_daemon():
+async def dban_daemon():
     for user_id, entry in list(HACKBANS.items()):
         guild = bot.get_guild(entry.get("guild", 0))
         if guild is None:
@@ -890,7 +913,7 @@ async def hackban_daemon():
             await guild.fetch_ban(target)
         except discord.NotFound:
             try:
-                await guild.ban(target, reason=f"Zeonine hackban daemon: {entry.get('reason', 'no reason')}")
+                await guild.ban(target, reason=f"Zeonine dban daemon: {entry.get('reason', 'no reason')}")
             except Exception:
                 pass
         except Exception:
@@ -917,10 +940,11 @@ async def status_loop():
 
 @bot.event
 async def on_ready():
-    global HACKBANS, WARNS
+    global HACKBANS, HACKBANS_SET, WARNS
     os.makedirs(TMP_DIR, exist_ok=True)
     os.makedirs(DELETED_DIR, exist_ok=True)
     HACKBANS = load_json(HACKBAN_FILE, {})
+    HACKBANS_SET = set(load_json(HACKBANS_SET_FILE, []))
     WARNS = load_json(WARNS_FILE, {})
     try:
         await bot.change_presence(status=discord.Status.online, activity=discord.CustomActivity(name="Moderating"))
@@ -946,8 +970,8 @@ async def on_ready():
         rules_refresh_loop.start()
     if not warn_expiry_loop.is_running():
         warn_expiry_loop.start()
-    if not hackban_daemon.is_running():
-        hackban_daemon.start()
+    if not dban_daemon.is_running():
+        dban_daemon.start()
     if not status_loop.is_running():
         status_loop.start()
     print(f"Zeonine online as {bot.user} | AI provider: {AI_PROVIDER} | Rules chars: {len(RULES_TEXT)}")
@@ -1026,11 +1050,11 @@ async def on_member_join(member):
         return
     reason = entry.get("reason", "no reason")
     try:
-        await member.guild.ban(member, reason=f"Zeonine hackban daemon: {reason}")
+        await member.guild.ban(member, reason=f"Zeonine dban daemon: {reason}")
     except Exception:
         return
     try:
-        await member.send(f"You have been instantly banned from {member.guild.name} by the Zeonine hackban daemon. Reason: {reason}")
+        await member.send(f"You have been instantly banned from {member.guild.name} by the Zeonine dban daemon. Reason: {reason}")
     except Exception:
         pass
 
@@ -1064,6 +1088,43 @@ async def on_command_error(ctx, error):
 async def ping_command(ctx):
     latency = round(bot.latency * 1000)
     embed = discord.Embed(title="Pong!", description=f"Gateway Latency: {latency}ms", color=discord.Color.green())
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="osinfo")
+async def osinfo_command(ctx):
+    embed = discord.Embed(title="Zeonine - OS Info", color=discord.Color.dark_green())
+    os_name = platform.system()
+    os_release = platform.release()
+    os_version = platform.version()
+    arch = platform.machine()
+    embed.add_field(name="OS", value=f"{os_name} {os_release}", inline=False)
+    embed.add_field(name="Version", value=trim(os_version, 1024), inline=False)
+    embed.add_field(name="Architecture", value=arch, inline=True)
+    
+    try:
+        kernel = os.uname()
+        embed.add_field(name="Kernel", value=kernel.release, inline=False)
+    except AttributeError:
+        embed.add_field(name="Kernel", value=os_release, inline=False)
+
+    is_android = "ANDROID_DATA" in os.environ or "PREFIX" in os.environ and "com.termux" in os.environ.get("PREFIX", "")
+    
+    if is_android:
+        build_key = "Unknown"
+        try:
+            build_key = subprocess.check_output(["getprop", "ro.build.fingerprint"], text=True, stderr=subprocess.DEVNULL).strip()
+        except Exception:
+            try:
+                with open("/system/build.prop", "r", encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("ro.build.fingerprint"):
+                            build_key = line.split("=", 1)[1].strip()
+                            break
+            except Exception:
+                pass
+        embed.add_field(name="Android Build Key", value=trim(build_key, 1024), inline=False)
+        
     await ctx.send(embed=embed)
 
 
@@ -1110,6 +1171,70 @@ async def unmute_command(ctx, member: discord.Member):
     await ctx.send(embed=discord.Embed(title="Member unmuted", description=member.mention, color=discord.Color.green()))
 
 
+@bot.command(name="vmute")
+@commands.guild_only()
+@commands.has_permissions(mute_members=True)
+@commands.bot_has_permissions(mute_members=True)
+async def vmute_command(ctx, member: discord.Member, *, reason: str = ""):
+    if not member.voice:
+        await ctx.send(embed=error_embed("That member is not in a voice channel."))
+        return
+    if not reason:
+        await ctx.send(embed=error_embed("A reason is required. Usage: -vmute <user> <reason>"))
+        return
+    details = {"Scope": "voice mute"}
+
+    async def executor(final_reason):
+        await member.edit(mute=True, reason=f"Zeonine vmute by {ctx.author}: {final_reason}")
+        return None
+
+    await moderation_pipeline(ctx, "vmute", member.mention, reason, details, executor)
+
+
+@bot.command(name="unvmute")
+@commands.guild_only()
+@commands.has_permissions(mute_members=True)
+@commands.bot_has_permissions(mute_members=True)
+async def unvmute_command(ctx, member: discord.Member):
+    if not member.voice or not member.voice.mute:
+        await ctx.send(embed=error_embed("That member is not voice muted."))
+        return
+    await member.edit(mute=False, reason=f"Zeonine unvmute by {ctx.author}")
+    await ctx.send(embed=discord.Embed(title="Member unmuted", description=member.mention, color=discord.Color.green()))
+
+
+@bot.command(name="deafen")
+@commands.guild_only()
+@commands.has_permissions(deafen_members=True)
+@commands.bot_has_permissions(deafen_members=True)
+async def deafen_command(ctx, member: discord.Member, *, reason: str = ""):
+    if not member.voice:
+        await ctx.send(embed=error_embed("That member is not in a voice channel."))
+        return
+    if not reason:
+        await ctx.send(embed=error_embed("A reason is required. Usage: -deafen <user> <reason>"))
+        return
+    details = {"Scope": "voice deafen"}
+
+    async def executor(final_reason):
+        await member.edit(deafen=True, reason=f"Zeonine deafen by {ctx.author}: {final_reason}")
+        return None
+
+    await moderation_pipeline(ctx, "deafen", member.mention, reason, details, executor)
+
+
+@bot.command(name="undeafen")
+@commands.guild_only()
+@commands.has_permissions(deafen_members=True)
+@commands.bot_has_permissions(deafen_members=True)
+async def undeafen_command(ctx, member: discord.Member):
+    if not member.voice or not member.voice.deaf:
+        await ctx.send(embed=error_embed("That member is not deafened."))
+        return
+    await member.edit(deafen=False, reason=f"Zeonine undeafen by {ctx.author}")
+    await ctx.send(embed=discord.Embed(title="Member undeafened", description=member.mention, color=discord.Color.green()))
+
+
 @bot.command(name="ban")
 @commands.guild_only()
 @commands.has_permissions(ban_members=True)
@@ -1152,6 +1277,150 @@ async def unban_command(ctx, user: discord.User):
         await ctx.send(embed=error_embed("That user is not banned."))
     except discord.Forbidden:
         await ctx.send(embed=error_embed("Zeonine lacks permission to unban."))
+
+
+@bot.command(name="hackban")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+@commands.bot_has_permissions(ban_members=True)
+async def hackban_command(ctx, user_id: int, *, reason: str = ""):
+    if user_id == bot.user.id:
+        await ctx.send(embed=error_embed("Zeonine cannot hackban itself."))
+        return
+    member = ctx.guild.get_member(user_id)
+    if member is not None:
+        await ctx.send(embed=error_embed("User is already in the server. Use -ban or -dban instead."))
+        return
+    if not reason:
+        await ctx.send(embed=error_embed("A reason is required. Usage: -hackban <user_id> <reason>"))
+        return
+    details = {"Scope": "preemptive ban"}
+
+    async def executor(final_reason):
+        target = discord.Object(id=user_id)
+        await ctx.guild.ban(target, reason=f"Zeonine hackban by {ctx.author}: {final_reason}")
+        HACKBANS_SET.add(str(user_id))
+        save_json(HACKBANS_SET_FILE, list(HACKBANS_SET))
+        return "User has been preemptively banned before entering."
+
+    await moderation_pipeline(ctx, "hackban", f"ID: {user_id}", reason, details, executor)
+
+
+@bot.command(name="dban")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+@commands.bot_has_permissions(ban_members=True)
+async def dban_command(ctx, user: discord.User, *, reason: str = ""):
+    if user.id == bot.user.id:
+        await ctx.send(embed=error_embed("Zeonine cannot dban itself."))
+        return
+    member = ctx.guild.get_member(user.id)
+    if member is not None:
+        problem = hierarchy_problem(ctx, member)
+        if problem:
+            await ctx.send(embed=error_embed(problem))
+            return
+    if not reason:
+        await ctx.send(embed=error_embed("A reason is required. Usage: -dban <user/id> <reason>"))
+        return
+    details = {"Daemon": "active", "On rejoin": "instant ban"}
+
+    async def executor(final_reason):
+        try:
+            await user.send(f"You have been daemon banned from {ctx.guild.name}. The Zeonine daemon will ban you instantly if you rejoin. Reason: {final_reason}")
+        except Exception:
+            pass
+        await ctx.guild.ban(user, reason=f"Zeonine dban by {ctx.author}: {final_reason}")
+        HACKBANS[str(user.id)] = {
+            "reason": final_reason,
+            "moderator": ctx.author.id,
+            "guild": ctx.guild.id,
+            "timestamp": time.time(),
+        }
+        save_json(HACKBAN_FILE, HACKBANS)
+        return "Daemon ban is active. The user will be banned instantly on any rejoin attempt and re-banned if anyone removes the ban."
+
+    await moderation_pipeline(ctx, "dban", f"{user.mention} ({user.id})", reason, details, executor)
+
+
+@bot.command(name="undban")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+@commands.bot_has_permissions(ban_members=True)
+async def undban_command(ctx, user: discord.User):
+    if str(user.id) not in HACKBANS:
+        await ctx.send(embed=error_embed("That user has no active daemon ban."))
+        return
+    HACKBANS.pop(str(user.id), None)
+    save_json(HACKBAN_FILE, HACKBANS)
+    try:
+        await ctx.guild.unban(user, reason=f"Zeonine undban by {ctx.author}")
+    except Exception:
+        pass
+    await ctx.send(embed=discord.Embed(title="Daemon ban removed", description=f"The daemon for {user.mention} was deactivated and the ban lifted.", color=discord.Color.green()))
+
+
+@bot.command(name="banlist")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+async def banlist_command(ctx):
+    try:
+        bans = [entry async for entry in ctx.guild.bans(limit=1000)]
+    except discord.Forbidden:
+        await ctx.send(embed=error_embed("I do not have permission to view bans."))
+        return
+    except Exception as e:
+        await ctx.send(embed=error_embed(f"Failed to fetch ban list: {e}"))
+        return
+        
+    if not bans:
+        await ctx.send(embed=discord.Embed(description="No active bans in this server.", color=discord.Color.blurple()))
+        return
+        
+    embed = discord.Embed(title=f"Ban List ({len(bans)})", color=discord.Color.dark_red())
+    for i, entry in enumerate(bans[:15], 1):
+        embed.add_field(
+            name=f"{entry.user.name} ({entry.user.id})",
+            value=f"Reason: {trim(entry.reason or 'No reason provided', 300)}",
+            inline=False
+        )
+    if len(bans) > 15:
+        embed.set_footer(text=f"Showing 15 of {len(bans)} bans.")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="hackbanlist")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+async def hackbanlist_command(ctx):
+    if not HACKBANS_SET:
+        await ctx.send(embed=discord.Embed(description="No hackbanned users.", color=discord.Color.blurple()))
+        return
+    embed = discord.Embed(title=f"Hackban List ({len(HACKBANS_SET)})", color=discord.Color.dark_red())
+    for i, uid in enumerate(list(HACKBANS_SET)[:15], 1):
+        embed.add_field(name=f"ID: {uid}", value="Preemptive ban", inline=False)
+    if len(HACKBANS_SET) > 15:
+        embed.set_footer(text=f"Showing 15 of {len(HACKBANS_SET)} hackbans.")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="dbanlist")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+async def dbanlist_command(ctx):
+    if not HACKBANS:
+        await ctx.send(embed=discord.Embed(description="No active daemon bans.", color=discord.Color.blurple()))
+        return
+    embed = discord.Embed(title=f"Daemon Ban List ({len(HACKBANS)})", color=discord.Color.dark_red())
+    for user_id, entry in list(HACKBANS.items())[:15]:
+        embed.add_field(
+            name=f"<@{user_id}> ({user_id})",
+            value=f"Reason: {trim(entry.get('reason', ''), 300)}\nBy: <@{entry.get('moderator')}>",
+            inline=False,
+        )
+    if len(HACKBANS) > 15:
+        embed.set_footer(text=f"Showing 15 of {len(HACKBANS)} daemon bans.")
+    await ctx.send(embed=embed)
 
 
 @bot.command(name="kick")
@@ -1272,77 +1541,6 @@ async def clearwarns_command(ctx, member: discord.Member):
     await ctx.send(embed=discord.Embed(title="Warnings cleared", description=f"All warnings for {member.mention} were removed.", color=discord.Color.green()))
 
 
-@bot.command(name="hackban")
-@commands.guild_only()
-@commands.has_permissions(ban_members=True)
-@commands.bot_has_permissions(ban_members=True)
-async def hackban_command(ctx, user: discord.User, *, reason: str = ""):
-    if user.id == bot.user.id:
-        await ctx.send(embed=error_embed("Zeonine cannot hackban itself."))
-        return
-    member = ctx.guild.get_member(user.id)
-    if member is not None:
-        problem = hierarchy_problem(ctx, member)
-        if problem:
-            await ctx.send(embed=error_embed(problem))
-            return
-    if not reason:
-        await ctx.send(embed=error_embed("A reason is required. Usage: -hackban <user/id> <reason>"))
-        return
-    details = {"Daemon": "active", "On rejoin": "instant ban"}
-
-    async def executor(final_reason):
-        try:
-            await user.send(f"You have been hackbanned from {ctx.guild.name}. The Zeonine daemon will ban you instantly if you rejoin. Reason: {final_reason}")
-        except Exception:
-            pass
-        await ctx.guild.ban(user, reason=f"Zeonine hackban by {ctx.author}: {final_reason}")
-        HACKBANS[str(user.id)] = {
-            "reason": final_reason,
-            "moderator": ctx.author.id,
-            "guild": ctx.guild.id,
-            "timestamp": time.time(),
-        }
-        save_json(HACKBAN_FILE, HACKBANS)
-        return "Hackban daemon is active. The user will be banned instantly on any rejoin attempt and re-banned if anyone removes the ban."
-
-    await moderation_pipeline(ctx, "hackban", f"{user.mention} ({user.id})", reason, details, executor)
-
-
-@bot.command(name="unhackban")
-@commands.guild_only()
-@commands.has_permissions(ban_members=True)
-@commands.bot_has_permissions(ban_members=True)
-async def unhackban_command(ctx, user: discord.User):
-    if str(user.id) not in HACKBANS:
-        await ctx.send(embed=error_embed("That user has no active hackban daemon."))
-        return
-    HACKBANS.pop(str(user.id), None)
-    save_json(HACKBAN_FILE, HACKBANS)
-    try:
-        await ctx.guild.unban(user, reason=f"Zeonine unhackban by {ctx.author}")
-    except Exception:
-        pass
-    await ctx.send(embed=discord.Embed(title="Hackban daemon removed", description=f"The daemon for {user.mention} was deactivated and the ban lifted.", color=discord.Color.green()))
-
-
-@bot.command(name="hackbans")
-@commands.guild_only()
-@commands.has_permissions(ban_members=True)
-async def hackbans_command(ctx):
-    if not HACKBANS:
-        await ctx.send(embed=discord.Embed(description="No active hackban daemons.", color=discord.Color.blurple()))
-        return
-    embed = discord.Embed(title="Active hackban daemons", color=discord.Color.dark_red())
-    for user_id, entry in list(HACKBANS.items())[:15]:
-        embed.add_field(
-            name=f"<@{user_id}> ({user_id})",
-            value=f"Reason: {trim(entry.get('reason', ''), 300)}\nBy: <@{entry.get('moderator')}>",
-            inline=False,
-        )
-    await ctx.send(embed=embed)
-
-
 @bot.command(name="purge")
 @commands.guild_only()
 @commands.has_permissions(manage_messages=True)
@@ -1366,6 +1564,22 @@ async def purge_command(ctx, amount: int, member: discord.Member = None):
     except Exception:
         pass
     await ctx.send(embed=discord.Embed(title="Purge complete", description=f"Deleted {len(deleted)} messages.", color=discord.Color.green()), delete_after=6)
+
+
+@bot.command(name="nuke")
+@commands.guild_only()
+@commands.has_permissions(manage_channels=True)
+@commands.bot_has_permissions(manage_channels=True)
+async def nuke_command(ctx):
+    confirmed = await quick_confirm(ctx, "Zeonine - Nuke Confirmation", f"Are you sure you want to nuke {ctx.channel.mention}? All messages will be deleted.")
+    if not confirmed:
+        await ctx.send(embed=discord.Embed(title="Action cancelled", color=discord.Color.dark_grey()))
+        return
+    pos = ctx.channel.position
+    new_channel = await ctx.channel.clone(reason=f"Zeonine nuke by {ctx.author}")
+    await ctx.channel.delete(reason=f"Zeonine nuke by {ctx.author}")
+    await new_channel.edit(position=pos, sync_permissions=True)
+    await new_channel.send(embed=discord.Embed(title="Channel Nuked", description="This channel has been nuked.", color=discord.Color.green()))
 
 
 @bot.command(name="lockdown")
@@ -1400,6 +1614,50 @@ async def unlock_command(ctx, channel: discord.TextChannel = None):
     LOCKED_CHANNELS.discard(channel.id)
     write_ztslo(channel)
     await ctx.send(embed=discord.Embed(title="Channel unlocked", description=f"{channel.mention} is now open.", color=discord.Color.green()))
+
+
+@bot.command(name="lockall")
+@commands.guild_only()
+@commands.has_permissions(manage_channels=True)
+@commands.bot_has_permissions(manage_channels=True)
+async def lockall_command(ctx):
+    confirmed = await quick_confirm(ctx, "Zeonine - Lockdown Confirmation", "Lock all text channels? Nobody will be able to send messages.")
+    if not confirmed:
+        await ctx.send(embed=discord.Embed(title="Action cancelled", color=discord.Color.dark_grey()))
+        return
+    count = 0
+    for channel in ctx.guild.text_channels:
+        overwrite = channel.overwrites_for(ctx.guild.default_role)
+        if overwrite.send_messages is not False:
+            overwrite.send_messages = False
+            overwrite.add_reactions = False
+            await channel.set_permissions(ctx.guild.default_role, overwrite=overwrite, reason=f"Zeonine lockall by {ctx.author}")
+            LOCKED_CHANNELS.add(channel.id)
+            write_ztslo(channel)
+            count += 1
+    await ctx.send(embed=discord.Embed(title="Channels locked", description=f"Locked {count} text channels.", color=discord.Color.red()))
+
+
+@bot.command(name="unlockall")
+@commands.guild_only()
+@commands.has_permissions(manage_channels=True)
+@commands.bot_has_permissions(manage_channels=True)
+async def unlockall_command(ctx):
+    confirmed = await quick_confirm(ctx, "Zeonine - Unlock Confirmation", "Unlock all text channels?")
+    if not confirmed:
+        await ctx.send(embed=discord.Embed(title="Action cancelled", color=discord.Color.dark_grey()))
+        return
+    count = 0
+    for channel in ctx.guild.text_channels:
+        overwrite = channel.overwrites_for(ctx.guild.default_role)
+        if overwrite.send_messages is False:
+            overwrite.send_messages = None
+            overwrite.add_reactions = None
+            await channel.set_permissions(ctx.guild.default_role, overwrite=overwrite, reason=f"Zeonine unlockall by {ctx.author}")
+            LOCKED_CHANNELS.discard(channel.id)
+            write_ztslo(channel)
+            count += 1
+    await ctx.send(embed=discord.Embed(title="Channels unlocked", description=f"Unlocked {count} text channels.", color=discord.Color.green()))
 
 
 @bot.command(name="softlock")
@@ -1450,6 +1708,81 @@ async def slowmode_command(ctx, seconds: int, channel: discord.TextChannel = Non
     await channel.edit(slowmode_delay=seconds, reason=f"Zeonine slowmode by {ctx.author}")
     write_ztslo(channel)
     await ctx.send(embed=discord.Embed(title="Slowmode updated", description=f"{channel.mention} slowmode set to {seconds}s.", color=discord.Color.green()))
+
+
+@bot.command(name="addrole")
+@commands.guild_only()
+@commands.has_permissions(manage_roles=True)
+@commands.bot_has_permissions(manage_roles=True)
+async def addrole_command(ctx, member: discord.Member, role: discord.Role, *, reason: str = ""):
+    if role in member.roles:
+        await ctx.send(embed=error_embed("That member already has that role."))
+        return
+    if ctx.author.id != ctx.guild.owner_id and role >= ctx.author.top_role:
+        await ctx.send(embed=error_embed("You cannot assign a role with an equal or higher position than your top role."))
+        return
+    if not reason:
+        reason = "No reason provided"
+    details = {"Role": role.name}
+
+    async def executor(final_reason):
+        await member.add_roles(role, reason=f"Zeonine addrole by {ctx.author}: {final_reason}")
+        return None
+
+    await moderation_pipeline(ctx, "addrole", member.mention, reason, details, executor)
+
+
+@bot.command(name="removerole")
+@commands.guild_only()
+@commands.has_permissions(manage_roles=True)
+@commands.bot_has_permissions(manage_roles=True)
+async def removerole_command(ctx, member: discord.Member, role: discord.Role, *, reason: str = ""):
+    if role not in member.roles:
+        await ctx.send(embed=error_embed("That member does not have that role."))
+        return
+    if ctx.author.id != ctx.guild.owner_id and role >= ctx.author.top_role:
+        await ctx.send(embed=error_embed("You cannot remove a role with an equal or higher position than your top role."))
+        return
+    if not reason:
+        reason = "No reason provided"
+    details = {"Role": role.name}
+
+    async def executor(final_reason):
+        await member.remove_roles(role, reason=f"Zeonine removerole by {ctx.author}: {final_reason}")
+        return None
+
+    await moderation_pipeline(ctx, "removerole", member.mention, reason, details, executor)
+
+
+@bot.command(name="userinfo")
+@commands.guild_only()
+async def userinfo_command(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    embed = discord.Embed(title=f"User Info - {member.display_name}", color=member.color)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="ID", value=member.id, inline=False)
+    embed.add_field(name="Account Created", value=f"<t:{int(member.created_at.timestamp())}:F>", inline=True)
+    embed.add_field(name="Joined Server", value=f"<t:{int(member.joined_at.timestamp())}:F>", inline=True)
+    roles_list = [role.mention for role in member.roles if role != ctx.guild.default_role]
+    embed.add_field(name=f"Roles ({len(roles_list)})", value=trim(", ".join(roles_list), 1024) if roles_list else "None", inline=False)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="serverinfo")
+@commands.guild_only()
+async def serverinfo_command(ctx):
+    guild = ctx.guild
+    embed = discord.Embed(title=f"Server Info - {guild.name}", color=discord.Color.blurple())
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.add_field(name="ID", value=guild.id, inline=False)
+    embed.add_field(name="Owner", value=guild.owner.mention, inline=True)
+    embed.add_field(name="Members", value=guild.member_count, inline=True)
+    embed.add_field(name="Text Channels", value=len(guild.text_channels), inline=True)
+    embed.add_field(name="Voice Channels", value=len(guild.voice_channels), inline=True)
+    embed.add_field(name="Roles", value=len(guild.roles), inline=True)
+    embed.add_field(name="Server Created", value=f"<t:{int(guild.created_at.timestamp())}:F>", inline=False)
+    await ctx.send(embed=embed)
 
 
 @bot.command(name="ruleschannel")
@@ -1618,7 +1951,7 @@ async def aistatus_command(ctx):
     embed.add_field(name="Provider", value=AI_PROVIDER, inline=True)
     embed.add_field(name="Mode", value=model, inline=True)
     embed.add_field(name="Rules loaded", value=f"{len(RULES_TEXT)} chars", inline=True)
-    embed.add_field(name="Active hackban daemons", value=str(len(HACKBANS)), inline=True)
+    embed.add_field(name="Active daemon bans", value=str(len(HACKBANS)), inline=True)
     await ctx.send(embed=embed)
 
 
@@ -1629,36 +1962,48 @@ async def aitest_command(ctx):
     await ctx.send(embed=discord.Embed(title="Zeonine AI Test", description="Testing AI connection...", color=discord.Color.blurple()))
     result = await ai_call("You are a test assistant. Reply with the single word: WORKING", "Say WORKING")
     if result is None:
-        await ctx.send(embed=error_embed("AI test failed. Check the console for the error message."))
+        await ctx.send(embed=error_embed("AI test failed. AI returned no response."))
+        return
+    if isinstance(result, str) and result.startswith("ERROR:"):
+        await ctx.send(embed=error_embed(f"AI test failed. {result}"))
         return
     await ctx.send(embed=discord.Embed(title="Zeonine AI Test", description=f"AI response: {trim(result, 500)}", color=discord.Color.green()))
 
 
 @bot.command(name="help")
 async def help_command(ctx):
-    embed = discord.Embed(title="Zeonine - Moderation Commands", color=discord.Color.blurple())
-    embed.add_field(name="-ping", value="Checks the bot latency.", inline=False)
-    embed.add_field(name="-mute <user> [duration] <reason>", value="Timeouts a member. Duration: s/m/h/d, default 60m.", inline=False)
-    embed.add_field(name="-unmute <user>", value="Removes the timeout.", inline=False)
-    embed.add_field(name="-warn <user> <reason> <number> <duration>", value="Issues warnings that expire after the duration (s/m/h/d).", inline=False)
-    embed.add_field(name="-warns <user>", value="Lists active warnings.", inline=False)
-    embed.add_field(name="-clearwarns <user>", value="Removes all warnings.", inline=False)
-    embed.add_field(name="-kick <user> <reason>", value="Kicks a member.", inline=False)
-    embed.add_field(name="-ban <user> <reason>", value="Bans a member.", inline=False)
-    embed.add_field(name="-unban <user_id>", value="Unbans a user.", inline=False)
-    embed.add_field(name="-hackban <user/id> <reason>", value="Bans and activates the hackban daemon: instant ban on rejoin.", inline=False)
-    embed.add_field(name="-unhackban <user/id>", value="Deactivates the hackban daemon.", inline=False)
-    embed.add_field(name="-hackbans", value="Lists active hackban daemons.", inline=False)
-    embed.add_field(name="-purge <amount> [user]", value="Bulk deletes messages.", inline=False)
-    embed.add_field(name="-lockdown / -unlock [channel]", value="Locks or unlocks a channel.", inline=False)
-    embed.add_field(name="-softlock / -softunlock [channel]", value="Disables or re-enables attachments and threads.", inline=False)
-    embed.add_field(name="-slowmode <seconds> [channel]", value="Sets slowmode.", inline=False)
-    embed.add_field(name="-ruleschannel <channel_id>", value="Sets the rules channel used by the AI.", inline=False)
-    embed.add_field(name="-reloadrules", value="Reloads the rules channel.", inline=False)
-    embed.add_field(name="-restore", value="Restores deleted channels and categories from ztslo backups.", inline=False)
-    embed.add_field(name="-aistatus", value="Shows AI and daemon status.", inline=False)
-    embed.add_field(name="-aitest", value="Tests the AI connection.", inline=False)
-    await ctx.send(embed=embed)
+    embed1 = discord.Embed(title="Zeonine - Moderation Commands (1/2)", color=discord.Color.blurple())
+    embed1.add_field(name="-ping", value="Checks the bot latency.", inline=False)
+    embed1.add_field(name="-osinfo", value="Shows host system info, kernel and Android Build Key if applicable.", inline=False)
+    embed1.add_field(name="-mute / -unmute <user> [duration] <reason>", value="Timeouts a member or removes timeout. Duration: s/m/h/d, default 60m.", inline=False)
+    embed1.add_field(name="-vmute / -unvmute <user> <reason>", value="Voice mutes or unmutes a member.", inline=False)
+    embed1.add_field(name="-deafen / -undeafen <user> <reason>", value="Deafens or undeafens a member in voice.", inline=False)
+    embed1.add_field(name="-warn <user> <reason> <number> <duration>", value="Issues warnings that expire after the duration (s/m/h/d).", inline=False)
+    embed1.add_field(name="-warns / -clearwarns <user>", value="Lists or removes all active warnings.", inline=False)
+    embed1.add_field(name="-kick <user> <reason>", value="Kicks a member.", inline=False)
+    embed1.add_field(name="-ban / -unban <user> <reason>", value="Bans or unbans a member.", inline=False)
+    embed1.add_field(name="-hackban <user_id> <reason>", value="Preemptively bans a user ID before they join.", inline=False)
+    embed1.add_field(name="-dban / -undban <user/id> <reason>", value="Daemon ban: instant ban on rejoin.", inline=False)
+    embed1.add_field(name="-banlist", value="Lists all active server bans.", inline=False)
+    embed1.add_field(name="-hackbanlist", value="Lists all preemptively hackbanned users.", inline=False)
+    embed1.add_field(name="-dbanlist", value="Lists all active daemon bans.", inline=False)
+    embed1.add_field(name="-purge <amount> [user]", value="Bulk deletes messages.", inline=False)
+    embed1.add_field(name="-nuke", value="Clones the current channel and deletes the old one.", inline=False)
+    
+    embed2 = discord.Embed(title="Zeonine - Moderation Commands (2/2)", color=discord.Color.blurple())
+    embed2.add_field(name="-lockdown / -unlock [channel]", value="Locks or unlocks a channel.", inline=False)
+    embed2.add_field(name="-lockall / -unlockall", value="Locks or unlocks all text channels.", inline=False)
+    embed2.add_field(name="-softlock / -softunlock [channel]", value="Disables or re-enables attachments and threads.", inline=False)
+    embed2.add_field(name="-slowmode <seconds> [channel]", value="Sets slowmode.", inline=False)
+    embed2.add_field(name="-addrole / -removerole <user> <role> [reason]", value="Adds or removes a role from a user.", inline=False)
+    embed2.add_field(name="-userinfo [user]", value="Shows information about a user.", inline=False)
+    embed2.add_field(name="-serverinfo", value="Shows information about the server.", inline=False)
+    embed2.add_field(name="-ruleschannel <id> / -reloadrules", value="Sets or reloads the rules channel used by the AI.", inline=False)
+    embed2.add_field(name="-restore", value="Restores deleted channels and categories from ztslo backups.", inline=False)
+    embed2.add_field(name="-aistatus / -aitest", value="Shows AI status or tests the AI connection.", inline=False)
+
+    await ctx.send(embed=embed1)
+    await ctx.send(embed=embed2)
 
 
 if __name__ == "__main__":
