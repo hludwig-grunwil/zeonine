@@ -576,7 +576,7 @@ def detect_injection(text):
 LOCAL_MODEL = None
 LOCAL_MODEL_ERROR = None
 LOCAL_MODEL_LOCK = threading.Lock()
-MODEL_STATE = {"state": "not_loaded", "error": "", "device": "", "model_id": SETTINGS["local_model_id"]}
+MODEL_STATE = {"state": "not_loaded", "error": "", "device": "", "kind": "", "model_id": SETTINGS["local_model_id"]}
 
 
 def _load_model_sync(model_id):
@@ -599,16 +599,8 @@ def _load_model_sync(model_id):
             "Run: python -m pip install -U 'transformers>=5.15'"
         )
 
-    auto_model = getattr(transformers, "AutoModel", None)
     auto_tokenizer = getattr(transformers, "AutoTokenizer", None)
     module_path = getattr(transformers, "__file__", "unknown")
-
-    if auto_model is None or not callable(getattr(auto_model, "from_pretrained", None)):
-        raise RuntimeError(
-            "transformers.AutoModel.from_pretrained is unavailable. "
-            f"Transformers version: {transformers_version}; module path: {module_path}. "
-            "Check for an incomplete installation or a local file/folder named 'transformers'."
-        )
 
     if auto_tokenizer is None or not callable(getattr(auto_tokenizer, "from_pretrained", None)):
         raise RuntimeError(
@@ -632,21 +624,37 @@ def _load_model_sync(model_id):
     )
     dtype = torch.float32 if device == "cpu" else torch.float16
 
-    try:
-        model = auto_model.from_pretrained(
-            model_id,
-            trust_remote_code=True,
-            dtype=dtype,
-        )
-    except TypeError:
-        model = auto_model.from_pretrained(
-            model_id,
-            trust_remote_code=True,
-            torch_dtype=dtype,
-        )
+    def _try_load(auto_cls):
+        try:
+            return auto_cls.from_pretrained(model_id, trust_remote_code=True, dtype=dtype)
+        except TypeError:
+            # Older Transformers releases name the argument torch_dtype.
+            return auto_cls.from_pretrained(model_id, trust_remote_code=True, torch_dtype=dtype)
+
+    # LFM and other text models are standard causal LMs: AutoModelForCausalLM
+    # loads them with the LM head so model.generate() and the chat template
+    # work. D1 Omni decision models expose their system_one() API through
+    # AutoModel, so fall back to AutoModel when the causal-LM class cannot
+    # load the repository.
+    model = None
+    load_errors = []
+    for cls_name in ("AutoModelForCausalLM", "AutoModel"):
+        auto_cls = getattr(transformers, cls_name, None)
+        if auto_cls is None or not callable(getattr(auto_cls, "from_pretrained", None)):
+            continue
+        try:
+            candidate = _try_load(auto_cls)
+        except Exception as exc:
+            load_errors.append(f"{cls_name}: {type(exc).__name__}: {trim(str(exc), 300)}")
+            continue
+        if candidate is None:
+            load_errors.append(f"{cls_name}: from_pretrained returned None")
+            continue
+        model = candidate
+        break
 
     if model is None:
-        raise RuntimeError(f"AutoModel.from_pretrained returned None for {model_id!r}.")
+        raise RuntimeError(" | ".join(load_errors) or "No usable Transformers model class was found.")
 
     model = model.to(device)
     model.eval()
@@ -671,30 +679,60 @@ def _load_model_sync(model_id):
 
     # The remote D1 Omni model defines tokenizer as a cached_property.
     # Assigning the already-loaded tokenizer prevents a second lazy import.
+    # On LFM/text models this simply keeps the tokenizer at hand for chat.
     model.tokenizer = tokenizer
 
+    if not callable(getattr(model, "system_one", None)) and not callable(getattr(model, "generate", None)):
+        raise RuntimeError(
+            f"{model_id!r} loaded, but it has neither system_one() (D1 Omni decision model) "
+            "nor generate() (LFM/text model). Zeonine cannot use this model."
+        )
     return model, device
+
+
+def _model_kind(model):
+    if model is None:
+        return ""
+    if callable(getattr(model, "system_one", None)):
+        return "decision"
+    return "text"
 
 
 def _get_local_model():
     global LOCAL_MODEL, LOCAL_MODEL_ERROR, MODEL_STATE
-    if LOCAL_MODEL is not None or LOCAL_MODEL_ERROR is not None:
+    if LOCAL_MODEL is not None:
         return LOCAL_MODEL
     with LOCAL_MODEL_LOCK:
-        if LOCAL_MODEL is not None or LOCAL_MODEL_ERROR is not None:
+        if LOCAL_MODEL is not None:
             return LOCAL_MODEL
+        if MODEL_STATE.get("state") == "killed":
+            # The AI was killed from the dashboard; it stays off until it is
+            # reloaded from the dashboard or with /aimodel.
+            return None
+        if LOCAL_MODEL_ERROR is not None:
+            return None
         try:
             model_id = SETTINGS["local_model_id"]
-            MODEL_STATE.update({"state": "installing", "error": "", "device": "", "model_id": model_id})
+            MODEL_STATE.update({"state": "installing", "error": "", "device": "", "kind": "", "model_id": model_id})
             model, device = _load_model_sync(model_id)
             LOCAL_MODEL = model
-            MODEL_STATE.update({"state": "loaded", "error": "", "device": device, "model_id": model_id})
+            MODEL_STATE.update({"state": "loaded", "error": "", "device": device, "kind": _model_kind(model), "model_id": model_id})
             print(f"Zeonine local AI loaded: {model_id} on {device}")
         except Exception as exc:
             LOCAL_MODEL_ERROR = str(exc)
-            MODEL_STATE.update({"state": "error", "error": str(exc), "device": "", "model_id": SETTINGS["local_model_id"]})
+            MODEL_STATE.update({"state": "error", "error": str(exc), "device": "", "kind": "", "model_id": SETTINGS["local_model_id"]})
             print(f"Zeonine local AI failed to load: {exc}")
         return LOCAL_MODEL
+
+
+def _preload_model():
+    # Started from setup_hook so the model downloads/loads while the bot logs
+    # in, instead of only when the first moderation action needs it.
+    try:
+        if _get_local_model() is not None:
+            print(f"Zeonine local AI preloaded: {SETTINGS['local_model_id']}")
+    except Exception as exc:
+        print(f"Zeonine local AI preload failed: {exc}")
 
 
 def _install_worker(model_id):
@@ -702,15 +740,15 @@ def _install_worker(model_id):
     with LOCAL_MODEL_LOCK:
         LOCAL_MODEL = None
         LOCAL_MODEL_ERROR = None
-        MODEL_STATE.update({"state": "installing", "error": "", "device": "", "model_id": model_id})
+        MODEL_STATE.update({"state": "installing", "error": "", "device": "", "kind": "", "model_id": model_id})
         try:
             model, device = _load_model_sync(model_id)
             LOCAL_MODEL = model
-            MODEL_STATE.update({"state": "loaded", "error": "", "device": device, "model_id": model_id})
+            MODEL_STATE.update({"state": "loaded", "error": "", "device": device, "kind": _model_kind(model), "model_id": model_id})
             print(f"Zeonine local AI installed: {model_id} on {device}")
         except Exception as exc:
             LOCAL_MODEL_ERROR = str(exc)
-            MODEL_STATE.update({"state": "error", "error": str(exc), "device": "", "model_id": model_id})
+            MODEL_STATE.update({"state": "error", "error": str(exc), "device": "", "kind": "", "model_id": model_id})
             print(f"Zeonine local AI install failed: {exc}")
 
 
@@ -725,6 +763,194 @@ def install_model(model_id):
     return True
 
 
+def kill_ai():
+    """Unload the local AI model, free its memory and turn the AI off.
+
+    Runs in a background thread because it waits for any inference that is
+    already running to finish. The AI stays off (state "killed") until it is
+    loaded again from the dashboard or with /aimodel.
+    """
+    global LOCAL_MODEL, LOCAL_MODEL_ERROR
+    with LOCAL_MODEL_LOCK:
+        model = LOCAL_MODEL
+        LOCAL_MODEL = None
+        LOCAL_MODEL_ERROR = None
+        MODEL_STATE.update(
+            {"state": "killed", "error": "", "device": "", "kind": "", "model_id": SETTINGS["local_model_id"]}
+        )
+    if model is None:
+        return False
+    del model
+    try:
+        import gc
+
+        gc.collect()
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    print("Zeonine local AI killed: model unloaded, AI off until reloaded")
+    return True
+
+
+LM_SYSTEM_PROMPT = (
+    "You are the decision engine of the Zeonine Discord moderation bot. You never chat and you never explain. "
+    "You read the STATE and answer every listed question with ONE single JSON object and nothing else. "
+    "For a noul question output a number between 0 and 1: the probability that the statement is true. "
+    "For a choice question output exactly one of the allowed option keys, as a string. "
+    "For a score question output a number between 0 and 1. "
+    "Output ONLY the JSON object, with no markdown, no code fences and no extra text."
+)
+
+
+def _normalize_decision_answers(answers):
+    # D1 Omni returns each answer as an object, for example
+    # {"approved": {"noul": 0.94}, "rule": {"choice": "CG4_HATE"}}.
+    # Moderation expects plain values, so unwrap the inner field.
+    if not isinstance(answers, dict):
+        return None
+    flat = {}
+    for key, value in answers.items():
+        if isinstance(value, dict):
+            for field in ("noul", "choice", "score", "text", "number", "date"):
+                if value.get(field) is not None:
+                    flat[key] = value[field]
+                    break
+        else:
+            flat[key] = value
+    return flat or None
+
+
+def _lm_question_spec(questions):
+    lines = []
+    for name, spec in (questions or {}).items():
+        spec = spec or {}
+        qtype = str(spec.get("type") or "noul")
+        line = "- {} ({}): {}".format(name, qtype, spec.get("instructions", ""))
+        criteria = spec.get("criteria")
+        if qtype == "choice" and isinstance(criteria, dict) and criteria:
+            line += " Allowed answers: " + ", ".join(str(key) for key in criteria) + "."
+        elif qtype == "score":
+            if isinstance(criteria, (list, tuple)) and criteria:
+                line += " Levels from lowest to highest: " + "; ".join(str(c) for c in criteria) + "."
+            line += " Answer with a number between 0 and 1."
+        else:
+            line += " Answer with a number between 0 and 1."
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _lm_generate_text(model, tokenizer, messages):
+    import torch
+
+    thinking_off = True
+    try:
+        encoded = tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True, enable_thinking=False
+        )
+    except TypeError:
+        # Templates without an enable_thinking switch (LFM2) or models that
+        # always think (LFM2.5-Thinking) fall back to the default template.
+        thinking_off = False
+        try:
+            encoded = tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True
+            )
+        except TypeError:
+            encoded = tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True, return_tensors="pt"
+            )
+    if isinstance(encoded, dict):
+        inputs = {key: value.to(model.device) for key, value in encoded.items() if hasattr(value, "to")}
+        prompt_len = inputs["input_ids"].shape[-1]
+    else:
+        inputs = encoded.to(model.device)
+        prompt_len = inputs.shape[-1]
+    # Models that cannot skip thinking need room for the reasoning block
+    # before the JSON answer; otherwise the answer would be cut off.
+    budget = 64 if thinking_off else 512
+    with torch.inference_mode():
+        output = model.generate(
+            **inputs,
+            max_new_tokens=budget,
+            do_sample=False,
+            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+        )
+    return tokenizer.decode(output[0][prompt_len:], skip_special_tokens=True)
+
+
+def _lm_parse_answers(text, questions):
+    if not text:
+        return None
+    # Strip the ...reasoning block when a thinking model emitted one.
+    for marker in ("</think>", "</reasoning>", "</answer>", "</output>"):
+        if marker in text:
+            text = text.rsplit(marker, 1)[-1]
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(0))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    answers = {}
+    for name, spec in (questions or {}).items():
+        if name not in data:
+            return None
+        raw = data[name]
+        qtype = str((spec or {}).get("type") or "noul")
+        if qtype == "choice":
+            value = str(raw).strip()
+            options = (spec or {}).get("criteria") or {}
+            if isinstance(options, dict) and value not in options:
+                lowered = {str(key).lower(): key for key in options}
+                value = lowered.get(value.lower(), value)
+            answers[name] = value
+            continue
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            if isinstance(raw, str):
+                low = raw.strip().lower()
+                if low in ("yes", "true"):
+                    number = 1.0
+                elif low in ("no", "false"):
+                    number = 0.0
+                else:
+                    return None
+            else:
+                return None
+        answers[name] = max(0.0, min(1.0, number))
+    return answers
+
+
+def _lm_decide_sync(model, state, questions):
+    tokenizer = getattr(model, "tokenizer", None)
+    if tokenizer is None:
+        return None
+    messages = [
+        {"role": "system", "content": LM_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                "STATE:\n"
+                + state
+                + "\n\nQUESTIONS:\n"
+                + _lm_question_spec(questions)
+                + "\n\nAnswer with a single JSON object with exactly these keys: "
+                + ", ".join(questions)
+                + "."
+            ),
+        },
+    ]
+    text = _lm_generate_text(model, tokenizer, messages)
+    return _lm_parse_answers(text, questions)
+
+
 def _d1_decide_sync(state, questions):
     model = _get_local_model()
     if model is None:
@@ -733,12 +959,16 @@ def _d1_decide_sync(state, questions):
     try:
         import torch
         with LOCAL_MODEL_LOCK, torch.inference_mode():
-            result = model.system_one(state, questions)
+            # D1 Omni decision models answer typed questions directly.
+            if callable(getattr(model, "system_one", None)):
+                result = model.system_one(state, questions)
+                answers = result.get("answers") if isinstance(result, dict) else None
+                return _normalize_decision_answers(answers)
+            # LFM and other text models answer through the chat template.
+            return _lm_decide_sync(model, state, questions)
     except Exception as exc:
         print(f"Zeonine local AI error: {exc}")
         return None
-    answers = result.get("answers") if isinstance(result, dict) else None
-    return answers if isinstance(answers, dict) else None
 
 
 async def d1_decide(state, questions):
@@ -1443,6 +1673,9 @@ class ZeonineBot(commands.Bot):
             self.dashboard_task = asyncio.create_task(run_dashboard())
         else:
             print("Zeonine dashboard disabled: aiohttp is not installed.")
+        # Pre-load the local AI model in the background while the bot logs
+        # in, so the first moderation action does not wait for a cold download.
+        threading.Thread(target=_preload_model, daemon=True, name="zeonine-ai-preload").start()
         try:
             await self.tree.sync()
         except Exception as exc:
@@ -2769,8 +3002,16 @@ async def aistatus_command(interaction: discord.Interaction):
     error = MODEL_STATE.get("error", "")
     gzbl_refresh()
     embed = discord.Embed(title="Zeonine AI Status", color=discord.Color.blurple())
+    kind = MODEL_STATE.get("kind", "")
+    if kind == "decision":
+        interface = "decision model (system_one)"
+    elif kind == "text":
+        interface = "text model (chat template)"
+    else:
+        interface = "unknown"
     embed.add_field(name="Provider", value="local (transformers)", inline=True)
     embed.add_field(name="Model", value=SETTINGS["local_model_id"], inline=True)
+    embed.add_field(name="Interface", value=interface, inline=True)
     embed.add_field(name="Model state", value=state, inline=True)
     if MODEL_STATE.get("device"):
         embed.add_field(name="Device", value=MODEL_STATE["device"], inline=True)
@@ -2781,12 +3022,12 @@ async def aistatus_command(interaction: discord.Interaction):
     await interaction.followup.send(embed=embed)
 
 
-@bot.tree.command(name="aitest", description="Test the local decision model.")
+@bot.tree.command(name="aitest", description="Test the local AI model (D1 Omni or LFM).")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(moderate_members=True)
 async def aitest_command(interaction: discord.Interaction):
     await interaction.response.defer(thinking=True)
-    await interaction.followup.send(embed=discord.Embed(title="Zeonine AI Test", description="Testing the local decision model (first use may take a while while the model downloads)...", color=discord.Color.blurple()))
+    await interaction.followup.send(embed=discord.Embed(title="Zeonine AI Test", description="Testing the local AI model (first use may take a while while the model downloads)...", color=discord.Color.blurple()))
     answers = await d1_decide(
         "This is a local AI test of the Zeonine moderation bot.",
         {
@@ -2798,7 +3039,7 @@ async def aitest_command(interaction: discord.Interaction):
         },
     )
     if answers is None:
-        await interaction.followup.send(embed=error_embed("AI test failed. The local model is unavailable."))
+        await interaction.followup.send(embed=error_embed("AI test failed. The local model is unavailable (not loaded, killed or error). Check /aistatus."))
         return
     await interaction.followup.send(embed=discord.Embed(title="Zeonine AI Test", description=f"Model answers: {trim(str(answers), 500)}", color=discord.Color.green()))
 
@@ -3115,6 +3356,20 @@ async def handle_model(request):
     return web.json_response({"ok": True, "state": dict(MODEL_STATE)})
 
 
+async def handle_ai_kill(request):
+    # Kill the AI process: unload the model, free its memory and turn the AI
+    # off. Runs in the background so the dashboard answers immediately even
+    # while an inference or a download is still running.
+    MODEL_STATE.update({"state": "killing", "error": ""})
+    threading.Thread(target=kill_ai, daemon=True, name="zeonine-ai-kill").start()
+    return web.json_response({"ok": True, "state": "killing"})
+
+
+async def handle_ai_reload(request):
+    install_model(SETTINGS["local_model_id"])
+    return web.json_response({"ok": True, "state": dict(MODEL_STATE)})
+
+
 async def handle_logs(request):
     guild_id_raw = request.query.get("guild_id", "")
     if not guild_id_raw.isdigit():
@@ -3168,6 +3423,8 @@ async def run_dashboard():
     app.router.add_get("/api/state", handle_state)
     app.router.add_post("/api/rules-channel", handle_rules_channel)
     app.router.add_post("/api/model", handle_model)
+    app.router.add_post("/api/ai/kill", handle_ai_kill)
+    app.router.add_post("/api/ai/reload", handle_ai_reload)
     app.router.add_get("/api/logs", handle_logs)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -3213,406 +3470,353 @@ DASHBOARD_HTML = r"""
 <link rel="icon" href="/logo.png">
 <style>
 :root {
-  --bg: #0d1017;
-  --panel: #151a24;
-  --panel-2: #1b2130;
-  --border: #252d3d;
-  --text: #e8ecf4;
-  --muted: #8b94a7;
-  --accent: #5865f2;
-  --accent-2: #7983f5;
-  --green: #3ba55d;
-  --red: #ed4245;
-  --yellow: #f0b232;
-  --radius: 14px;
-  --shadow: 0 6px 18px rgba(0,0,0,.28);
+  --bg:#10131a; --panel:#171c26; --border:#262e3d; --text:#e8ecf4; --muted:#8b94a7;
+  --accent:#5865f2; --green:#3ba55d; --red:#ed4245; --yellow:#f0b232;
 }
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body {
-  background: radial-gradient(1200px 600px at 80% -10%, #1a2140 0%, var(--bg) 55%) fixed;
-  color: var(--text);
-  font-family: "Segoe UI", system-ui, -apple-system, Roboto, Ubuntu, sans-serif;
-  font-size: 14px;
-  min-height: 100vh;
-}
-.app { display: flex; min-height: 100vh; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--text); font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif; min-height:100vh; }
+a { color:var(--accent); }
 
-.sidebar {
-  width: 236px;
-  flex-shrink: 0;
-  background: linear-gradient(180deg, #141927 0%, #10141d 100%);
-  border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  position: sticky;
-  top: 0;
-  height: 100vh;
-}
-.brand { display: flex; align-items: center; gap: 12px; padding: 18px 16px; border-bottom: 1px solid var(--border); }
-.brand-logo {
-  width: 42px; height: 42px; border-radius: 12px; object-fit: cover;
-  box-shadow: 0 4px 14px rgba(88,101,242,.45);
-  border: 1px solid rgba(255,255,255,.12);
-}
-.brand-name { font-weight: 700; font-size: 17px; letter-spacing: .4px; }
-.brand-sub { font-size: 11.5px; color: var(--muted); }
-.sidebar nav { padding: 12px 10px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
-.nav-btn {
-  display: flex; align-items: center; gap: 11px;
-  background: none; border: none; color: var(--muted);
-  font-size: 14px; font-family: inherit; text-align: left;
-  padding: 10px 12px; border-radius: 10px; cursor: pointer;
-  transition: background .15s, color .15s;
-}
-.nav-btn:hover { background: var(--panel-2); color: var(--text); }
-.nav-btn.active { background: linear-gradient(135deg, var(--accent), #7b5cf0); color: #fff; box-shadow: 0 4px 12px rgba(88,101,242,.35); }
-.nav-ico { width: 18px; height: 18px; flex-shrink: 0; }
-.sidebar-foot { padding: 14px 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); line-height: 1.8; }
-.sidebar-foot b { color: var(--text); }
-.lang-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.lang-row select { padding: 5px 8px; font-size: 12px; flex: 1; }
+header { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:14px 16px; border-bottom:1px solid var(--border); background:var(--panel); }
+header img { width:40px; height:40px; border-radius:10px; }
+header .title { font-size:18px; font-weight:700; }
+header .sub { color:var(--muted); font-size:12px; }
+header .right { margin-left:auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+#updated { font-size:12px; color:var(--muted); }
+#updated.err { color:var(--red); }
 
-.main { flex: 1; min-width: 0; padding: 24px 28px 44px; }
-.topbar { display: flex; align-items: baseline; gap: 14px; margin-bottom: 22px; }
-.topbar h1 { font-size: 22px; font-weight: 700; letter-spacing: .2px; }
-.muted { color: var(--muted); font-size: 12.5px; }
-.tab { display: none; }
-.tab.active { display: block; animation: fade .25s ease; }
-@keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+nav { display:flex; gap:6px; padding:12px 0; flex-wrap:wrap; }
+nav button { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 14px; cursor:pointer; font-size:14px; }
+nav button.active { background:var(--accent); border-color:var(--accent); }
+.tab { display:none; }
+.tab.active { display:block; }
+.wrap { max-width:980px; margin:0 auto; padding:0 16px 24px; }
 
-.card {
-  background: linear-gradient(180deg, var(--panel) 0%, #131824 100%);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 20px;
-  margin-bottom: 16px;
-  box-shadow: var(--shadow);
-  transition: border-color .2s;
-}
-.card:hover { border-color: #313c52; }
-.card h2 { font-size: 15.5px; margin-bottom: 5px; }
-.hint { font-size: 12.5px; color: var(--muted); margin-bottom: 14px; line-height: 1.6; }
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 14px; }
+.card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:14px; }
+.card h2 { font-size:15px; margin-bottom:10px; }
+.hint { color:var(--muted); font-size:12.5px; margin-bottom:10px; }
 
-select, input[type="text"], input:not([type]) {
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  border-radius: 9px;
-  padding: 9px 12px;
-  font-family: inherit;
-  font-size: 13.5px;
-  outline: none;
-  min-width: 0;
-  transition: border-color .15s, box-shadow .15s;
-}
-select:focus, input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(88,101,242,.18); }
-.btn {
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  border-radius: 9px;
-  padding: 9px 16px;
-  font-family: inherit;
-  font-size: 13.5px;
-  cursor: pointer;
-  transition: border-color .15s, transform .1s;
-}
-.btn:hover { border-color: var(--accent); }
-.btn:active { transform: scale(.97); }
-.btn.primary { background: linear-gradient(135deg, var(--accent), #7b5cf0); border-color: transparent; color: #fff; }
-.btn.primary:hover { filter: brightness(1.12); }
-.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
-.row label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
-.msg { margin-top: 10px; font-size: 13px; color: var(--muted); min-height: 18px; }
-.msg.ok { color: #7ee2a0; }
-.msg.error { color: #ff9a9c; }
+select, input[type=text] { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-size:14px; max-width:100%; }
+button.btn { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:8px 14px; cursor:pointer; font-size:14px; }
+button.btn.danger { background:var(--red); }
+button.btn.ghost { background:transparent; border:1px solid var(--border); color:var(--text); }
+button.btn:disabled { opacity:.4; cursor:default; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.msg { font-size:13px; margin-top:8px; min-height:18px; }
+.msg.ok { color:var(--green); }
+.msg.err { color:var(--red); }
 
-.badge {
-  display: inline-flex; align-items: center; gap: 6px;
-  border-radius: 999px; padding: 3px 11px;
-  font-size: 12px; font-weight: 600;
-  background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
-}
-.badge.green { color: #7ee2a0; border-color: #2c5a3d; background: #17281e; }
-.badge.red { color: #ff9a9c; border-color: #6b2b2d; background: #2a1819; }
-.badge.yellow { color: #ffd98a; border-color: #6b562b; background: #2a2218; }
+.gcard { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:12px; }
+.ghead { display:flex; align-items:center; gap:10px; }
+.ghead img { width:36px; height:36px; border-radius:50%; }
+.gname { font-weight:700; }
+.gsub { color:var(--muted); font-size:12.5px; }
+.cat { color:var(--muted); font-size:13px; margin-top:6px; overflow-wrap:anywhere; }
+.gcard details { margin-top:8px; }
+.gcard summary, .entry summary { color:var(--muted); font-size:12.5px; cursor:pointer; }
 
-.bar { height: 9px; border-radius: 999px; background: var(--panel-2); overflow: hidden; margin: 8px 0 6px; }
-.bar > div { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), #9b5cf0); transition: width .4s ease; }
-.bar.green > div { background: linear-gradient(90deg, #2d8f54, #52d67f); }
-.bar.red > div { background: linear-gradient(90deg, #b93a3d, #ed6a6d); }
-.stat-title { font-size: 11.5px; text-transform: uppercase; letter-spacing: .9px; color: var(--muted); font-weight: 700; }
-.stat-value { font-size: 15px; margin-top: 6px; word-break: break-word; }
-.stat-sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; line-height: 1.6; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:10px; }
+.kv { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; }
+.kv .k { color:var(--muted); font-size:11.5px; text-transform:uppercase; letter-spacing:.4px; }
+.kv .v { font-size:15px; font-weight:600; margin-top:2px; overflow-wrap:anywhere; }
+.kv .s { color:var(--muted); font-size:12px; }
 
-.guild-head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
-.guild-icon { width: 46px; height: 46px; border-radius: 13px; background: linear-gradient(135deg, var(--panel-2), #222a3c); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 19px; color: var(--accent-2); overflow: hidden; flex-shrink: 0; }
-.guild-icon img { width: 100%; height: 100%; object-fit: cover; }
-.guild-name { font-size: 16px; font-weight: 700; }
-.guild-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
-.cat-block { margin-bottom: 12px; }
-.cat-name { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); margin-bottom: 7px; display: flex; align-items: center; gap: 8px; }
-.cat-name::after { content: ""; flex: 1; height: 1px; background: var(--border); }
-.chan-list { display: flex; flex-wrap: wrap; gap: 6px; }
-.chan {
-  display: inline-flex; align-items: center; gap: 6px;
-  background: var(--panel-2); border: 1px solid var(--border);
-  border-radius: 8px; padding: 4px 10px; font-size: 13px;
-}
-.chan .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
-.chan .tag { font-size: 10px; font-weight: 700; color: #a5acff; border: 1px solid #3b3f7a; background: #191b30; border-radius: 999px; padding: 1px 7px; }
+#model-status { margin-top:10px; font-size:13.5px; overflow-wrap:anywhere; }
+.state { display:inline-block; padding:2px 8px; border-radius:20px; font-size:12px; font-weight:700; }
+.state.loaded { background:var(--green); color:#fff; }
+.state.installing { background:var(--yellow); color:#222; }
+.state.error, .state.killing { background:var(--red); color:#fff; }
+.state.killed, .state.not_loaded { background:var(--muted); color:#111; }
 
-.filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
-#log-list { display: flex; flex-direction: column; gap: 8px; }
-.log-entry { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--tc, var(--muted)); border-radius: 11px; padding: 11px 14px; transition: border-color .15s; }
-.log-entry:hover { border-color: #35405a; border-left-color: var(--tc, var(--muted)); }
-.log-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.log-type { font-weight: 700; font-size: 13px; color: var(--tc, var(--muted)); }
-.log-time { font-size: 12px; color: var(--muted); margin-left: auto; white-space: nowrap; }
-.log-body { margin-top: 7px; font-size: 13.5px; line-height: 1.65; color: #c9cfdb; word-break: break-word; }
-.log-body .lab { color: var(--muted); font-size: 12px; }
-.log-body .content { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; margin: 4px 0; white-space: pre-wrap; }
-.log-body .old { text-decoration: line-through; opacity: .75; }
-.log-body .arrow { color: var(--muted); margin: 0 6px; }
-.mini { font-size: 12px; color: var(--muted); }
-.empty { padding: 40px 0; text-align: center; color: var(--muted); }
-#log-more { margin-top: 12px; width: 100%; }
-@media (max-width: 820px) {
-  .app { flex-direction: column; }
-  .sidebar { width: 100%; height: auto; position: static; flex-direction: row; align-items: center; flex-wrap: wrap; }
-  .sidebar nav { flex-direction: row; flex-wrap: wrap; }
-  .sidebar-foot { border-top: none; margin-left: auto; }
-  .main { padding: 16px; }
-}
+.loghead { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px; margin-bottom:10px; }
+.entry { background:var(--panel); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:8px; padding:10px 12px; margin-bottom:8px; }
+.entry .top { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
+.badge { font-size:12px; font-weight:700; padding:1px 8px; border-radius:12px; color:#fff; }
+.entry time { color:var(--muted); font-size:12px; margin-left:auto; }
+.desc { margin-top:4px; font-size:13.5px; overflow-wrap:anywhere; white-space:pre-wrap; }
+.entry pre { margin-top:6px; font-size:12px; background:var(--bg); padding:8px; border-radius:6px; overflow:auto; max-height:220px; }
+#log-count { color:var(--muted); font-size:12.5px; margin:8px 0; }
+.empty { color:var(--muted); padding:20px; text-align:center; }
+@media (max-width:640px) { header .right { width:100%; } }
 </style>
 </head>
 <body>
-<div class="app">
-  <aside class="sidebar">
-    <div class="brand">
-      <img class="brand-logo" src="/logo.png" alt="Zeonine">
-      <div>
-        <div class="brand-name">Zeonine</div>
-        <div class="brand-sub" data-i18n="sidebar.local">dashboard local</div>
-      </div>
+<header>
+  <img src="/logo.png" alt="">
+  <div>
+    <div class="title">Zeonine</div>
+    <div class="sub" data-i18n="header.sub">dashboard local</div>
+  </div>
+  <div class="right">
+    <span id="bot-line" class="sub"></span>
+    <span id="updated"></span>
+    <select id="lang"></select>
+  </div>
+</header>
+
+<div class="wrap">
+<nav>
+  <button class="nav-btn active" data-tab="servers" data-i18n="nav.servers">Servidores</button>
+  <button class="nav-btn" data-tab="settings" data-i18n="nav.settings">Configurações</button>
+  <button class="nav-btn" data-tab="system" data-i18n="nav.system">Sistema</button>
+  <button class="nav-btn" data-tab="logs" data-i18n="nav.logs">Logs</button>
+</nav>
+
+<section class="tab active" id="tab-servers">
+  <div id="servers" class="empty" data-i18n="servers.empty">Nenhum servidor ainda.</div>
+</section>
+
+<section class="tab" id="tab-settings">
+  <div class="card">
+    <h2 data-i18n="settings.rules.title">Canal de regras por servidor</h2>
+    <div class="hint" data-i18n="settings.rules.hint">Canal que a IA lê para conhecer as regras de cada servidor.</div>
+    <div class="row">
+      <select id="rules-guild"></select>
+      <select id="rules-channel"></select>
+      <button class="btn" id="rules-save" data-i18n="settings.rules.save">Salvar</button>
     </div>
-    <nav>
-      <button class="nav-btn active" data-tab="servers">
-        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
-        <span data-i18n="nav.servers">Servidores</span>
-      </button>
-      <button class="nav-btn" data-tab="settings">
-        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        <span data-i18n="nav.settings">Configurações</span>
-      </button>
-      <button class="nav-btn" data-tab="system">
-        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-        <span data-i18n="nav.system">Sistema</span>
-      </button>
-      <button class="nav-btn" data-tab="logs">
-        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-        <span data-i18n="nav.logs">Logs</span>
-      </button>
-    </nav>
-    <div class="sidebar-foot">
-      <div class="lang-row">
-        <span data-i18n="sidebar.lang">Idioma</span>
-        <select id="lang"></select>
-      </div>
-      <div><span data-i18n="sidebar.bot">Bot</span>: <b id="bot-tag">...</b></div>
-      <div><span data-i18n="sidebar.latency">Latência</span>: <b id="bot-latency">-</b></div>
-      <div><span data-i18n="sidebar.guilds">Servidores</span>: <b id="bot-guilds">-</b></div>
+    <div id="rules-current" class="hint" style="margin:10px 0 0"></div>
+    <div id="rules-msg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2 data-i18n="settings.model.title">Modelo de IA</h2>
+    <div class="hint" data-i18n="settings.model.hint">ID do modelo no formato organizacao/nome.</div>
+    <div class="row">
+      <input type="text" id="model-input" placeholder="LiquidAI/LFM2-1.2B" style="flex:1; min-width:200px">
+      <button class="btn" id="model-install" data-i18n="settings.model.install">Instalar modelo</button>
     </div>
-  </aside>
+    <div id="model-status"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn danger" id="ai-kill" data-i18n="ai.kill">Kill AI process</button>
+      <button class="btn ghost" id="ai-reload" data-i18n="ai.reload">Recarregar IA</button>
+    </div>
+    <div id="ai-note" class="msg"></div>
+  </div>
+</section>
 
-  <main class="main">
-    <header class="topbar">
-      <h1 id="tab-title">Servidores</h1>
-      <span class="muted" id="updated"></span>
-    </header>
+<section class="tab" id="tab-system">
+  <div id="system" class="grid"></div>
+</section>
 
-    <section id="tab-servers" class="tab active">
-      <div id="servers-list"></div>
-    </section>
-
-    <section id="tab-settings" class="tab">
-      <div class="card">
-        <h2 data-i18n="settings.rules.title">Canal de regras por servidor</h2>
-        <p class="hint" data-i18n="settings.rules.hint">Canal que a IA lê para conhecer as regras de cada servidor. Também pode ser definido com /rulechannel no Discord.</p>
-        <div class="row">
-          <label><span data-i18n="settings.rules.guild">Servidor</span><select id="rules-guild" style="min-width:190px"></select></label>
-          <label><span data-i18n="settings.rules.channel">Canal de regras</span><select id="rules-channel" style="min-width:220px"></select></label>
-          <button id="rules-save" class="btn primary" data-i18n="settings.rules.save">Salvar</button>
-        </div>
-        <div id="rules-current" class="msg"></div>
-      </div>
-
-      <div class="card">
-        <h2 data-i18n="settings.model.title">Modelo de IA (Hugging Face)</h2>
-        <p class="hint" data-i18n="settings.model.hint">ID do modelo usado pela IA local, no formato organizacao/nome-do-modelo. Instalar modelo baixa e carrega o modelo escolhido, substituindo o atual. Também disponível com /aimodel no Discord.</p>
-        <div class="row">
-          <input id="model-id" data-i18n-ph="settings.model.placeholder" placeholder="organizacao/nome-do-modelo" style="flex:1; min-width:240px">
-          <button id="model-install" class="btn primary" data-i18n="settings.model.install">Instalar modelo</button>
-        </div>
-        <div class="row" style="margin-top:12px; gap:8px">
-          <span class="badge" id="model-badge">-</span>
-          <span class="mini" id="model-device"></span>
-        </div>
-        <div id="model-error" class="msg error"></div>
-      </div>
-    </section>
-
-    <section id="tab-system" class="tab">
-      <div class="grid" id="system-grid"></div>
-    </section>
-
-    <section id="tab-logs" class="tab">
-      <div class="filter-bar">
-        <select id="log-guild" style="min-width:190px"></select>
-        <select id="log-type" style="min-width:200px"></select>
-        <select id="log-day" style="min-width:150px"></select>
-        <input id="log-search" data-i18n-ph="logs.search" placeholder="Buscar nos logs..." style="flex:1; min-width:180px">
-        <button id="log-refresh" class="btn" data-i18n="logs.refresh">Atualizar</button>
-      </div>
-      <div class="mini" id="log-stats" style="margin-bottom:10px"></div>
-      <div id="log-list"></div>
-      <button id="log-more" class="btn" data-i18n="logs.more">Carregar mais</button>
-    </section>
-  </main>
+<section class="tab" id="tab-logs">
+  <div class="loghead">
+    <select id="log-guild"></select>
+    <select id="log-type"></select>
+    <select id="log-day"></select>
+    <input type="text" id="log-search" data-i18n-ph="logs.search" placeholder="Buscar nos logs...">
+    <button class="btn" id="log-refresh" data-i18n="logs.refresh">Atualizar</button>
+  </div>
+  <div id="log-count"></div>
+  <div id="log-list"></div>
+  <div class="row" style="margin-top:10px">
+    <button class="btn ghost" id="log-more" data-i18n="logs.more">Carregar mais</button>
+  </div>
+</section>
 </div>
 
 <script>
-const LANG_NAMES = { 'pt-BR': 'Português (Brasil)', 'gl': 'Galego', 'es': 'Español', 'en-GB': 'English (UK)', 'en': 'English (US)' };
-const T = {};
+var LANG_NAMES = { 'pt-BR': 'Português (Brasil)', 'es': 'Español', 'gl': 'Galego', 'en': 'English' };
+var T = {};
+
 T['pt-BR'] = {
  'nav.servers':'Servidores','nav.settings':'Configurações','nav.system':'Sistema','nav.logs':'Logs',
- 'tab.servers':'Servidores','tab.settings':'Configurações','tab.system':'Sistema','tab.logs':'Logs',
- 'sidebar.local':'dashboard local','sidebar.bot':'Bot','sidebar.latency':'Latência','sidebar.guilds':'Servidores','sidebar.lang':'Idioma',
- 'updated.prefix':'atualizado','updated.error':'erro de conexão com o bot',
+ 'header.sub':'dashboard local','updated.prefix':'atualizado','updated.error':'erro de conexão',
+ 'servers.empty':'Nenhum servidor ainda. Convide o bot ou aguarde ele conectar.',
+ 'guild.members':'membros','guild.roles':'cargos','guild.rules':'regras','guild.norules':'sem canal de regras','guild.channels':'Canais',
  'settings.rules.title':'Canal de regras por servidor',
  'settings.rules.hint':'Canal que a IA lê para conhecer as regras de cada servidor. Também pode ser definido com /rulechannel no Discord.',
- 'settings.rules.guild':'Servidor','settings.rules.channel':'Canal de regras','settings.rules.save':'Salvar','settings.rules.none':'(nenhum)',
- 'settings.rules.msg.none':'Este servidor ainda não tem canal de regras configurado.',
- 'settings.rules.current':'Canal de regras atual','settings.rules.saved':'Salvo.','settings.rules.chars':'caracteres de regras carregados.','settings.rules.err':'Erro:',
+ 'settings.rules.save':'Salvar','settings.rules.none':'(nenhum)','settings.rules.current':'Canal de regras atual','settings.rules.msg.none':'Este servidor ainda não tem canal de regras configurado.',
+ 'settings.rules.saved':'Salvo.','settings.rules.chars':'caracteres de regras carregados.','settings.rules.err':'Erro:',
  'settings.model.title':'Modelo de IA (Hugging Face)',
- 'settings.model.hint':'ID do modelo usado pela IA local, no formato organizacao/nome-do-modelo. "Instalar modelo" baixa e carrega o modelo escolhido, substituindo o modelo atual. Também disponível com /aimodel no Discord.',
- 'settings.model.install':'Instalar modelo','settings.model.placeholder':'organizacao/nome-do-modelo',
- 'model.loaded':'carregado','model.installing':'instalando / baixando...','model.error':'erro ao carregar','model.notloaded':'não carregado',
- 'model.started':'Instalação iniciada em segundo plano. O status aparece abaixo do campo.','model.needid':'Digite o ID do modelo.','model.invalid':'Erro: ID inválido',
- 'system.disk':'Disco','system.cpu':'CPU','system.gpu':'GPU','system.os':'Sistema operacional','system.kernel':'Kernel','system.env':'Ambiente',
- 'system.nogpu':'Nenhuma GPU detectada','system.nogpu.sub':'Sem NVIDIA/nvidia-smi e sem CUDA ativo no PyTorch.',
- 'system.used':'usados','system.free':'Livre:','system.total':'Total:','system.cores':'núcleos','system.usage':'uso','system.installpsutil':'instale psutil',
+ 'settings.model.hint':'ID no formato organizacao/nome. Aceita modelos de decisão (LiquidAI/d1-omni-600M) e modelos de texto tipo LFM (LFM2, LFM2.5, LFM3...). Também com /aimodel no Discord.',
+ 'settings.model.install':'Instalar modelo',
+ 'model.loaded':'carregado','model.installing':'instalando / baixando...','model.error':'erro ao carregar','model.not_loaded':'não carregado','model.killed':'desligada','model.killing':'desligando...',
+ 'model.kind.decision':'modelo de decisão (system_one)','model.kind.text':'modelo de texto (chat)',
+ 'model.needid':'Digite o ID do modelo.','model.invalid':'Erro: ID inválido','model.started':'Instalação iniciada em segundo plano.',
+ 'ai.kill':'Kill AI process','ai.kill.confirm':'Desligar a IA local? O modelo é removido da memória e a IA fica desativada até ser recarregada.','ai.kill.note':'IA desligada: modelo removido da memória. Use Recarregar IA para religar.',
+ 'ai.reload':'Recarregar IA','ai.reload.note':'Recarregamento iniciado em segundo plano.','ai.err':'Erro:',
+ 'system.os':'Sistema operacional','system.kernel':'Kernel','system.env':'Ambiente','system.cpu':'CPU','system.gpu':'GPU','system.disk':'Disco',
+ 'system.nogpu':'Nenhuma GPU detectada','system.nogpu.sub':'Sem NVIDIA/nvidia-smi e sem CUDA ativo no PyTorch.','system.used':'usados','system.free':'Livre:','system.cores':'núcleos','system.usage':'uso',
  'system.uptime.sys':'Uptime do sistema','system.uptime.bot':'Uptime do bot',
- 'logs.search':'Buscar nos logs...','logs.refresh':'Atualizar','logs.more':'Carregar mais','logs.all':'Todos os tipos','logs.day':'Dia','logs.of':'de','logs.shown':'eventos exibidos',
- 'logs.empty':'Nenhum log deste tipo neste dia. Os logs ficam salvos em arquivo, mesmo se algo for apagado no Discord.',
- 'logs.noguild':'Nenhum servidor.','logs.loaderr':'Erro ao carregar logs:',
- 'servers.empty':'Nenhum servidor ainda. Convide o bot ou aguarde ele conectar.',
- 'guild.members':'membros','guild.roles':'cargos','guild.rules':'regras',
- 'lt.message_create':'Mensagem criada','lt.message_delete':'Mensagem deletada','lt.message_edit':'Mensagem editada','lt.bulk_message_delete':'Bulk delete','lt.channel_nuke':'Canal nukado','lt.reaction_add':'Reação adicionada','lt.reaction_remove':'Reação removida','lt.reaction_clear':'Reações limpas','lt.thread_create':'Tópico criado','lt.thread_delete':'Tópico apagado','lt.channel_create':'Canal criado','lt.channel_delete':'Canal deletado','lt.channel_update':'Canal atualizado','lt.role_create':'Cargo criado','lt.role_delete':'Cargo deletado','lt.role_update':'Cargo atualizado','lt.member_role_add':'Cargo atribuído','lt.member_role_remove':'Cargo retirado','lt.nickname_change':'Nickname alterado','lt.antinuke':'Antinuke disparado'
+ 'logs.search':'Buscar nos logs...','logs.refresh':'Atualizar','logs.more':'Carregar mais','logs.all':'Todos os tipos','logs.raw':'dados originais','logs.total':'eventos','logs.shown':'exibidos',
+ 'logs.empty':'Nenhum log deste tipo neste dia. Os logs ficam salvos em arquivo, mesmo se algo for apagado no Discord.','logs.noguild':'Nenhum servidor.','logs.loaderr':'Erro ao carregar logs:',
+ 'lt.message_create':'Mensagem criada','lt.message_delete':'Mensagem deletada','lt.message_edit':'Mensagem editada','lt.bulk_message_delete':'Bulk delete','lt.channel_nuke':'Canal nukado','lt.reaction_add':'Reação adicionada','lt.reaction_remove':'Reação removida','lt.reaction_clear':'Reações limpas','lt.thread_create':'Tópico criado','lt.thread_delete':'Tópico apagado','lt.channel_create':'Canal criado','lt.channel_delete':'Canal deletado','lt.channel_update':'Canal atualizado','lt.role_create':'Cargo criado','lt.role_delete':'Cargo deletado','lt.role_update':'Cargo atualizado','lt.member_role_add':'Cargo atribuído','lt.member_role_remove':'Cargo retirado','lt.nickname_change':'Nickname alterado','lt.antinuke':'Antinuke disparado',
+ 'ld.message_create':'{user} em {channel}: {content}',
+ 'ld.message_delete':'{deleted_by} deletou uma mensagem de {user} em {channel}: {content}',
+ 'ld.message_edit':'{user} editou uma mensagem em {channel}: {before} → {after}',
+ 'ld.bulk_message_delete':'{deleted_by} deletou {count} mensagens em {channel}',
+ 'ld.channel_nuke':'{by} nukou o canal {channel}',
+ 'ld.reaction_add':'{user} reagiu {emoji} em {channel}',
+ 'ld.reaction_remove':'{user} removeu a reação {emoji} em {channel}',
+ 'ld.reaction_clear':'{count} reações foram removidas em {channel}',
+ 'ld.thread_create':'{owner} criou o tópico {name} em {parent}',
+ 'ld.thread_delete':'{deleted_by} deletou o tópico {name} de {parent}',
+ 'ld.channel_create':'{created_by} criou o canal {name} ({kind})',
+ 'ld.channel_delete':'{deleted_by} deletou o canal {name} ({kind})',
+ 'ld.channel_update':'{updated_by} atualizou o canal {name} ({kind})',
+ 'ld.role_create':'{created_by} criou o cargo {role}',
+ 'ld.role_delete':'{deleted_by} deletou o cargo {role}',
+ 'ld.role_update':'{updated_by} atualizou o cargo {role}',
+ 'ld.member_role_add':'{by} adicionou o cargo {role} a {member}',
+ 'ld.member_role_remove':'{by} removeu o cargo {role} de {member}',
+ 'ld.nickname_change':'{by} alterou o nickname de {member}: {before} → {after}',
+ 'ld.antinuke':'Antinuke disparado: canais apagados: {deleted} | restaurados: {restored} | falhas: {failed} | deletadores: {deleters}'
 };
-T['es'] = {
- 'nav.servers':'Servidores','nav.settings':'Ajustes','nav.system':'Sistema','nav.logs':'Registros',
- 'tab.servers':'Servidores','tab.settings':'Ajustes','tab.system':'Sistema','tab.logs':'Registros',
- 'sidebar.local':'panel local','sidebar.bot':'Bot','sidebar.latency':'Latencia','sidebar.guilds':'Servidores','sidebar.lang':'Idioma',
- 'updated.prefix':'actualizado','updated.error':'error de conexión con el bot',
- 'settings.rules.title':'Canal de reglas por servidor',
- 'settings.rules.hint':'El canal que la IA lee para conocer las reglas de cada servidor. También se puede definir con /rulechannel en Discord.',
- 'settings.rules.guild':'Servidor','settings.rules.channel':'Canal de reglas','settings.rules.save':'Guardar','settings.rules.none':'(ninguno)',
- 'settings.rules.msg.none':'Este servidor todavía no tiene canal de reglas configurado.',
- 'settings.rules.current':'Canal de reglas actual','settings.rules.saved':'Guardado.','settings.rules.chars':'caracteres de reglas cargados.','settings.rules.err':'Error:',
- 'settings.model.title':'Modelo de IA (Hugging Face)',
- 'settings.model.hint':'ID del modelo usado por la IA local, en formato organizacion/nombre-del-modelo. "Instalar modelo" descarga y carga el modelo elegido, sustituyendo el actual. También disponible con /aimodel en Discord.',
- 'settings.model.install':'Instalar modelo','settings.model.placeholder':'organizacion/nombre-del-modelo',
- 'model.loaded':'cargado','model.installing':'instalando / descargando...','model.error':'error al cargar','model.notloaded':'no cargado',
- 'model.started':'Instalación iniciada en segundo plano. El estado aparece debajo del campo.','model.needid':'Escribe el ID del modelo.','model.invalid':'Error: ID inválido',
- 'system.disk':'Disco','system.cpu':'CPU','system.gpu':'GPU','system.os':'Sistema operativo','system.kernel':'Kernel','system.env':'Entorno',
- 'system.nogpu':'Ninguna GPU detectada','system.nogpu.sub':'Sin NVIDIA/nvidia-smi y sin CUDA activo en PyTorch.',
- 'system.used':'usados','system.free':'Libre:','system.total':'Total:','system.cores':'núcleos','system.usage':'uso','system.installpsutil':'instala psutil',
- 'system.uptime.sys':'Uptime del sistema','system.uptime.bot':'Uptime del bot',
- 'logs.search':'Buscar en los registros...','logs.refresh':'Actualizar','logs.more':'Cargar más','logs.all':'Todos los tipos','logs.day':'Día','logs.of':'de','logs.shown':'eventos mostrados',
- 'logs.empty':'No hay registros de este tipo en este día. Los registros se guardan en un archivo, aunque algo se borre en Discord.',
- 'logs.noguild':'Ningún servidor.','logs.loaderr':'Error al cargar registros:',
- 'servers.empty':'Aún no hay servidores. Invita al bot o espera a que se conecte.',
- 'guild.members':'miembros','guild.roles':'cargos','guild.rules':'reglas',
- 'lt.message_create':'Mensaje creado','lt.message_delete':'Mensaje eliminado','lt.message_edit':'Mensaje editado','lt.bulk_message_delete':'Eliminación masiva','lt.channel_nuke':'Canal nukado','lt.reaction_add':'Reacción añadida','lt.reaction_remove':'Reacción eliminada','lt.reaction_clear':'Reacciones limpiadas','lt.thread_create':'Hilo creado','lt.thread_delete':'Hilo eliminado','lt.channel_create':'Canal creado','lt.channel_delete':'Canal eliminado','lt.channel_update':'Canal actualizado','lt.role_create':'Rol creado','lt.role_delete':'Rol eliminado','lt.role_update':'Rol actualizado','lt.member_role_add':'Rol añadido','lt.member_role_remove':'Rol quitado','lt.nickname_change':'Apodo cambiado','lt.antinuke':'Antinuke activado'
-};
-T['gl'] = {
- 'nav.servers':'Servidores','nav.settings':'Configuración','nav.system':'Sistema','nav.logs':'Rexistros',
- 'tab.servers':'Servidores','tab.settings':'Configuración','tab.system':'Sistema','tab.logs':'Rexistros',
- 'sidebar.local':'panel local','sidebar.bot':'Bot','sidebar.latency':'Latencia','sidebar.guilds':'Servidores','sidebar.lang':'Idioma',
- 'updated.prefix':'actualizado','updated.error':'erro de conexión co bot',
- 'settings.rules.title':'Canal de regras por servidor',
- 'settings.rules.hint':'O canal que a IA le para coñecer as regras de cada servidor. Tamén se pode definir con /rulechannel no Discord.',
- 'settings.rules.guild':'Servidor','settings.rules.channel':'Canle de regras','settings.rules.save':'Gardar','settings.rules.none':'(ningún)',
- 'settings.rules.msg.none':'Este servidor aínda non ten canal de regras configurado.',
- 'settings.rules.current':'Canle de regras actual','settings.rules.saved':'Gardado.','settings.rules.chars':'caracteres de regras cargados.','settings.rules.err':'Erro:',
- 'settings.model.title':'Modelo de IA (Hugging Face)',
- 'settings.model.hint':'ID do modelo usado pola IA local, en formato organizacion/nome-do-modelo. "Instalar modelo" descarga e carga o modelo elixido, substituíndo o actual. Tamén dispoñible con /aimodel no Discord.',
- 'settings.model.install':'Instalar modelo','settings.model.placeholder':'organizacion/nome-do-modelo',
- 'model.loaded':'cargado','model.installing':'instalando / descargando...','model.error':'erro ao cargar','model.notloaded':'non cargado',
- 'model.started':'Instalación comezada en segundo plano. O estado aparece debaixo do campo.','model.needid':'Escribe o ID do modelo.','model.invalid':'Erro: ID non válido',
- 'system.disk':'Disco','system.cpu':'CPU','system.gpu':'GPU','system.os':'Sistema operativo','system.kernel':'Kernel','system.env':'Contorno',
- 'system.nogpu':'Ningunha GPU detectada','system.nogpu.sub':'Sen NVIDIA/nvidia-smi e sen CUDA activo no PyTorch.',
- 'system.used':'usados','system.free':'Libre:','system.total':'Total:','system.cores':'núcleos','system.usage':'uso','system.installpsutil':'instala psutil',
- 'system.uptime.sys':'Uptime do sistema','system.uptime.bot':'Uptime do bot',
- 'logs.search':'Buscar nos rexistros...','logs.refresh':'Actualizar','logs.more':'Cargar máis','logs.all':'Todos os tipos','logs.day':'Día','logs.of':'de','logs.shown':'eventos amosados',
- 'logs.empty':'Non hai rexistros deste tipo neste día. Os rexistros gárdanse nun ficheiro, aínda que algo se borre en Discord.',
- 'logs.noguild':'Ningún servidor.','logs.loaderr':'Erro ao cargar os rexistros:',
- 'servers.empty':'Aínda non hai servidores. Invita ao bot ou agarda a que se conecte.',
- 'guild.members':'membros','guild.roles':'cargos','guild.rules':'regras',
- 'lt.message_create':'Mensaxe creada','lt.message_delete':'Mensaxe eliminada','lt.message_edit':'Mensaxe editada','lt.bulk_message_delete':'Eliminación masiva','lt.channel_nuke':'Canal nukado','lt.reaction_add':'Reacción engadida','lt.reaction_remove':'Reacción eliminada','lt.reaction_clear':'Reaccións limpas','lt.thread_create':'Fío creado','lt.thread_delete':'Fío eliminado','lt.channel_create':'Canal creado','lt.channel_delete':'Canal eliminado','lt.channel_update':'Canal actualizado','lt.role_create':'Cargo creado','lt.role_delete':'Cargo eliminado','lt.role_update':'Cargo actualizado','lt.member_role_add':'Cargo engadido','lt.member_role_remove':'Cargo retirado','lt.nickname_change':'Alcume cambiado','lt.antinuke':'Antinuke activado'
-};
+
 T['en'] = {
  'nav.servers':'Servers','nav.settings':'Settings','nav.system':'System','nav.logs':'Logs',
- 'tab.servers':'Servers','tab.settings':'Settings','tab.system':'System','tab.logs':'Logs',
- 'sidebar.local':'local dashboard','sidebar.bot':'Bot','sidebar.latency':'Latency','sidebar.guilds':'Servers','sidebar.lang':'Language',
- 'updated.prefix':'updated','updated.error':'connection error with the bot',
+ 'header.sub':'local dashboard','updated.prefix':'updated','updated.error':'connection error',
+ 'servers.empty':'No servers yet. Invite the bot or wait for it to connect.',
+ 'guild.members':'members','guild.roles':'roles','guild.rules':'rules','guild.norules':'no rules channel','guild.channels':'Channels',
  'settings.rules.title':'Rules channel per server',
  'settings.rules.hint':"The channel the AI reads to learn each server's rules. It can also be set with /rulechannel in Discord.",
- 'settings.rules.guild':'Server','settings.rules.channel':'Rules channel','settings.rules.save':'Save','settings.rules.none':'(none)',
- 'settings.rules.msg.none':'This server has no rules channel set yet.',
- 'settings.rules.current':'Current rules channel','settings.rules.saved':'Saved.','settings.rules.chars':'characters of rules loaded.','settings.rules.err':'Error:',
+ 'settings.rules.save':'Save','settings.rules.none':'(none)','settings.rules.current':'Current rules channel','settings.rules.msg.none':'This server has no rules channel set yet.',
+ 'settings.rules.saved':'Saved.','settings.rules.chars':'characters of rules loaded.','settings.rules.err':'Error:',
  'settings.model.title':'AI model (Hugging Face)',
- 'settings.model.hint':'ID of the model used by the local AI, in org/model-name format. "Install model" downloads and loads the chosen model, replacing the current one. Also available with /aimodel in Discord.',
- 'settings.model.install':'Install model','settings.model.placeholder':'org/model-name',
- 'model.loaded':'loaded','model.installing':'installing / downloading...','model.error':'failed to load','model.notloaded':'not loaded',
- 'model.started':'Installation started in the background. Status shows below the field.','model.needid':'Type the model ID.','model.invalid':'Error: invalid model id',
- 'system.disk':'Disk','system.cpu':'CPU','system.gpu':'GPU','system.os':'Operating system','system.kernel':'Kernel','system.env':'Environment',
- 'system.nogpu':'No GPU detected','system.nogpu.sub':'No NVIDIA/nvidia-smi and no CUDA active in PyTorch.',
- 'system.used':'used','system.free':'Free:','system.total':'Total:','system.cores':'cores','system.usage':'usage','system.installpsutil':'install psutil',
+ 'settings.model.hint':'ID in org/name format. Accepts decision models (LiquidAI/d1-omni-600M) and text models like LFM (LFM2, LFM2.5, LFM3...). Also with /aimodel in Discord.',
+ 'settings.model.install':'Install model',
+ 'model.loaded':'loaded','model.installing':'installing / downloading...','model.error':'failed to load','model.not_loaded':'not loaded','model.killed':'off','model.killing':'turning off...',
+ 'model.kind.decision':'decision model (system_one)','model.kind.text':'text model (chat)',
+ 'model.needid':'Type the model ID.','model.invalid':'Error: invalid model id','model.started':'Installation started in the background.',
+ 'ai.kill':'Kill AI process','ai.kill.confirm':'Turn the local AI off? The model is unloaded from memory and the AI stays disabled until reloaded.','ai.kill.note':'AI off: model removed from memory. Use Reload AI to turn it back on.',
+ 'ai.reload':'Reload AI','ai.reload.note':'Reload started in the background.','ai.err':'Error:',
+ 'system.os':'Operating system','system.kernel':'Kernel','system.env':'Environment','system.cpu':'CPU','system.gpu':'GPU','system.disk':'Disk',
+ 'system.nogpu':'No GPU detected','system.nogpu.sub':'No NVIDIA/nvidia-smi and no CUDA active in PyTorch.','system.used':'used','system.free':'Free:','system.cores':'cores','system.usage':'usage',
  'system.uptime.sys':'System uptime','system.uptime.bot':'Bot uptime',
- 'logs.search':'Search logs...','logs.refresh':'Refresh','logs.more':'Load more','logs.all':'All types','logs.day':'Day','logs.of':'of','logs.shown':'events shown',
- 'logs.empty':'No logs of this type on this day. Logs are kept in a file, even if something is deleted on Discord.',
- 'logs.noguild':'No server.','logs.loaderr':'Error loading logs:',
- 'servers.empty':'No servers yet. Invite the bot or wait for it to connect.',
- 'guild.members':'members','guild.roles':'roles','guild.rules':'rules',
- 'lt.message_create':'Message created','lt.message_delete':'Message deleted','lt.message_edit':'Message edited','lt.bulk_message_delete':'Bulk delete','lt.channel_nuke':'Channel nuked','lt.reaction_add':'Reaction added','lt.reaction_remove':'Reaction removed','lt.reaction_clear':'Reactions cleared','lt.thread_create':'Thread created','lt.thread_delete':'Thread deleted','lt.channel_create':'Channel created','lt.channel_delete':'Channel deleted','lt.channel_update':'Channel updated','lt.role_create':'Role created','lt.role_delete':'Role deleted','lt.role_update':'Role updated','lt.member_role_add':'Role added','lt.member_role_remove':'Role removed','lt.nickname_change':'Nickname changed','lt.antinuke':'Antinuke triggered'
+ 'logs.search':'Search logs...','logs.refresh':'Refresh','logs.more':'Load more','logs.all':'All types','logs.raw':'raw data','logs.total':'events','logs.shown':'shown',
+ 'logs.empty':'No logs of this type on this day. Logs are kept in a file, even if something is deleted on Discord.','logs.noguild':'No server.','logs.loaderr':'Error loading logs:',
+ 'lt.message_create':'Message created','lt.message_delete':'Message deleted','lt.message_edit':'Message edited','lt.bulk_message_delete':'Bulk delete','lt.channel_nuke':'Channel nuked','lt.reaction_add':'Reaction added','lt.reaction_remove':'Reaction removed','lt.reaction_clear':'Reactions cleared','lt.thread_create':'Thread created','lt.thread_delete':'Thread deleted','lt.channel_create':'Channel created','lt.channel_delete':'Channel deleted','lt.channel_update':'Channel updated','lt.role_create':'Role created','lt.role_delete':'Role deleted','lt.role_update':'Role updated','lt.member_role_add':'Role added','lt.member_role_remove':'Role removed','lt.nickname_change':'Nickname changed','lt.antinuke':'Antinuke triggered',
+ 'ld.message_create':'{user} in {channel}: {content}',
+ 'ld.message_delete':'{deleted_by} deleted a message by {user} in {channel}: {content}',
+ 'ld.message_edit':'{user} edited a message in {channel}: {before} → {after}',
+ 'ld.bulk_message_delete':'{deleted_by} deleted {count} messages in {channel}',
+ 'ld.channel_nuke':'{by} nuked the channel {channel}',
+ 'ld.reaction_add':'{user} reacted {emoji} in {channel}',
+ 'ld.reaction_remove':'{user} removed the reaction {emoji} in {channel}',
+ 'ld.reaction_clear':'{count} reactions were cleared in {channel}',
+ 'ld.thread_create':'{owner} created the thread {name} in {parent}',
+ 'ld.thread_delete':'{deleted_by} deleted the thread {name} from {parent}',
+ 'ld.channel_create':'{created_by} created the channel {name} ({kind})',
+ 'ld.channel_delete':'{deleted_by} deleted the channel {name} ({kind})',
+ 'ld.channel_update':'{updated_by} updated the channel {name} ({kind})',
+ 'ld.role_create':'{created_by} created the role {role}',
+ 'ld.role_delete':'{deleted_by} deleted the role {role}',
+ 'ld.role_update':'{updated_by} updated the role {role}',
+ 'ld.member_role_add':'{by} added the role {role} to {member}',
+ 'ld.member_role_remove':'{by} removed the role {role} from {member}',
+ 'ld.nickname_change':'{by} changed the nickname of {member}: {before} → {after}',
+ 'ld.antinuke':'Antinuke triggered: deleted: {deleted} | restored: {restored} | failed: {failed} | deleters: {deleters}'
 };
-T['en-GB'] = T['en'];
 
-const LOG_COLORS = {
+T['es'] = {
+ 'nav.servers':'Servidores','nav.settings':'Ajustes','nav.system':'Sistema','nav.logs':'Registros',
+ 'header.sub':'panel local','updated.prefix':'actualizado','updated.error':'error de conexión',
+ 'servers.empty':'Aún no hay servidores. Invita al bot o espera a que se conecte.',
+ 'guild.members':'miembros','guild.roles':'roles','guild.rules':'reglas','guild.norules':'sin canal de reglas','guild.channels':'Canales',
+ 'settings.rules.title':'Canal de reglas por servidor',
+ 'settings.rules.hint':'El canal que la IA lee para conocer las reglas de cada servidor. También se puede definir con /rulechannel en Discord.',
+ 'settings.rules.save':'Guardar','settings.rules.none':'(ninguno)','settings.rules.current':'Canal de reglas actual','settings.rules.msg.none':'Este servidor todavía no tiene canal de reglas configurado.',
+ 'settings.rules.saved':'Guardado.','settings.rules.chars':'caracteres de reglas cargados.','settings.rules.err':'Error:',
+ 'settings.model.title':'Modelo de IA (Hugging Face)',
+ 'settings.model.hint':'ID en formato organizacion/nombre. Acepta modelos de decisión (LiquidAI/d1-omni-600M) y modelos de texto tipo LFM (LFM2, LFM2.5, LFM3...). También con /aimodel en Discord.',
+ 'settings.model.install':'Instalar modelo',
+ 'model.loaded':'cargado','model.installing':'instalando / descargando...','model.error':'error al cargar','model.not_loaded':'no cargado','model.killed':'apagada','model.killing':'apagando...',
+ 'model.kind.decision':'modelo de decisión (system_one)','model.kind.text':'modelo de texto (chat)',
+ 'model.needid':'Escribe el ID del modelo.','model.invalid':'Error: ID no válido','model.started':'Instalación iniciada en segundo plano.',
+ 'ai.kill':'Kill AI process','ai.kill.confirm':'¿Apagar la IA local? El modelo se quita de la memoria y la IA queda desactivada hasta recargarla.','ai.kill.note':'IA apagada: modelo quitado de la memoria. Usa Recargar IA para encenderla.',
+ 'ai.reload':'Recargar IA','ai.reload.note':'Recarga iniciada en segundo plano.','ai.err':'Error:',
+ 'system.os':'Sistema operativo','system.kernel':'Kernel','system.env':'Entorno','system.cpu':'CPU','system.gpu':'GPU','system.disk':'Disco',
+ 'system.nogpu':'No se detectó GPU','system.nogpu.sub':'Sin NVIDIA/nvidia-smi y sin CUDA activo en PyTorch.','system.used':'usados','system.free':'Libre:','system.cores':'núcleos','system.usage':'uso',
+ 'system.uptime.sys':'Uptime del sistema','system.uptime.bot':'Uptime del bot',
+ 'logs.search':'Buscar en los registros...','logs.refresh':'Actualizar','logs.more':'Cargar más','logs.all':'Todos los tipos','logs.raw':'datos originales','logs.total':'eventos','logs.shown':'mostrados',
+ 'logs.empty':'No hay registros de este tipo en este día. Los registros se guardan en un archivo, aunque algo se borre en Discord.','logs.noguild':'Ningún servidor.','logs.loaderr':'Error al cargar registros:',
+ 'lt.message_create':'Mensaje creado','lt.message_delete':'Mensaje eliminado','lt.message_edit':'Mensaje editado','lt.bulk_message_delete':'Eliminación masiva','lt.channel_nuke':'Canal nukeado','lt.reaction_add':'Reacción añadida','lt.reaction_remove':'Reacción eliminada','lt.reaction_clear':'Reacciones limpiadas','lt.thread_create':'Hilo creado','lt.thread_delete':'Hilo eliminado','lt.channel_create':'Canal creado','lt.channel_delete':'Canal eliminado','lt.channel_update':'Canal actualizado','lt.role_create':'Rol creado','lt.role_delete':'Rol eliminado','lt.role_update':'Rol actualizado','lt.member_role_add':'Rol añadido','lt.member_role_remove':'Rol quitado','lt.nickname_change':'Apodo cambiado','lt.antinuke':'Antinuke activado',
+ 'ld.message_create':'{user} en {channel}: {content}',
+ 'ld.message_delete':'{deleted_by} borró un mensaje de {user} en {channel}: {content}',
+ 'ld.message_edit':'{user} editó un mensaje en {channel}: {before} → {after}',
+ 'ld.bulk_message_delete':'{deleted_by} borró {count} mensajes en {channel}',
+ 'ld.channel_nuke':'{by} nukeó el canal {channel}',
+ 'ld.reaction_add':'{user} reaccionó {emoji} en {channel}',
+ 'ld.reaction_remove':'{user} quitó la reacción {emoji} en {channel}',
+ 'ld.reaction_clear':'Se quitaron {count} reacciones en {channel}',
+ 'ld.thread_create':'{owner} creó el hilo {name} en {parent}',
+ 'ld.thread_delete':'{deleted_by} borró el hilo {name} de {parent}',
+ 'ld.channel_create':'{created_by} creó el canal {name} ({kind})',
+ 'ld.channel_delete':'{deleted_by} borró el canal {name} ({kind})',
+ 'ld.channel_update':'{updated_by} actualizó el canal {name} ({kind})',
+ 'ld.role_create':'{created_by} creó el rol {role}',
+ 'ld.role_delete':'{deleted_by} borró el rol {role}',
+ 'ld.role_update':'{updated_by} actualizó el rol {role}',
+ 'ld.member_role_add':'{by} añadió el rol {role} a {member}',
+ 'ld.member_role_remove':'{by} quitó el rol {role} a {member}',
+ 'ld.nickname_change':'{by} cambió el apodo de {member}: {before} → {after}',
+ 'ld.antinuke':'Antinuke activado: borrados: {deleted} | restaurados: {restored} | fallidos: {failed} | borradores: {deleters}'
+};
+
+T['gl'] = {
+ 'nav.servers':'Servidores','nav.settings':'Configuración','nav.system':'Sistema','nav.logs':'Rexistros',
+ 'header.sub':'panel local','updated.prefix':'actualizado','updated.error':'erro de conexión',
+ 'servers.empty':'Aínda non hai servidores. Convida ao bot ou agarda a que se conecte.',
+ 'guild.members':'membros','guild.roles':'cargos','guild.rules':'regras','guild.norules':'sen canle de regras','guild.channels':'Canles',
+ 'settings.rules.title':'Canle de regras por servidor',
+ 'settings.rules.hint':'A canle que a IA le para coñecer as regras de cada servidor. Tamén se pode definir con /rulechannel en Discord.',
+ 'settings.rules.save':'Gardar','settings.rules.none':'(ningún)','settings.rules.current':'Canle de regras actual','settings.rules.msg.none':'Este servidor aínda non ten canle de regras configurada.',
+ 'settings.rules.saved':'Gardado.','settings.rules.chars':'caracteres de regras cargados.','settings.rules.err':'Erro:',
+ 'settings.model.title':'Modelo de IA (Hugging Face)',
+ 'settings.model.hint':'ID en formato organizacion/nome. Acepta modelos de decisión (LiquidAI/d1-omni-600M) e modelos de texto tipo LFM (LFM2, LFM2.5, LFM3...). Tamén con /aimodel en Discord.',
+ 'settings.model.install':'Instalar modelo',
+ 'model.loaded':'cargado','model.installing':'instalando / descargando...','model.error':'erro ao cargar','model.not_loaded':'non cargado','model.killed':'apagada','model.killing':'apagando...',
+ 'model.kind.decision':'modelo de decisión (system_one)','model.kind.text':'modelo de texto (chat)',
+ 'model.needid':'Escribe o ID do modelo.','model.invalid':'Erro: ID non válido','model.started':'Instalación comezada en segundo plano.',
+ 'ai.kill':'Kill AI process','ai.kill.confirm':'¿Apagar a IA local? O modelo quítase da memoria e a IA queda desactivada ata recargala.','ai.kill.note':'IA apagada: modelo quitado da memoria. Usa Recargar IA para acendela.',
+ 'ai.reload':'Recargar IA','ai.reload.note':'Recarga comezada en segundo plano.','ai.err':'Erro:',
+ 'system.os':'Sistema operativo','system.kernel':'Kernel','system.env':'Contorno','system.cpu':'CPU','system.gpu':'GPU','system.disk':'Disco',
+ 'system.nogpu':'Non se detectou GPU','system.nogpu.sub':'Sen NVIDIA/nvidia-smi e sen CUDA activo no PyTorch.','system.used':'usados','system.free':'Libre:','system.cores':'núcleos','system.usage':'uso',
+ 'system.uptime.sys':'Uptime do sistema','system.uptime.bot':'Uptime do bot',
+ 'logs.search':'Buscar nos rexistros...','logs.refresh':'Actualizar','logs.more':'Cargar máis','logs.all':'Todos os tipos','logs.raw':'datos orixinais','logs.total':'eventos','logs.shown':'amosados',
+ 'logs.empty':'Non hai rexistros deste tipo neste día. Os rexistros gárdanse nun ficheiro, aínda que algo se borre en Discord.','logs.noguild':'Ningún servidor.','logs.loaderr':'Erro ao cargar os rexistros:',
+ 'lt.message_create':'Mensaxe creada','lt.message_delete':'Mensaxe eliminada','lt.message_edit':'Mensaxe editada','lt.bulk_message_delete':'Eliminación masiva','lt.channel_nuke':'Canle nukeada','lt.reaction_add':'Reacción engadida','lt.reaction_remove':'Reacción eliminada','lt.reaction_clear':'Reaccións limpas','lt.thread_create':'Fío creado','lt.thread_delete':'Fío eliminado','lt.channel_create':'Canle creada','lt.channel_delete':'Canle eliminada','lt.channel_update':'Canle actualizada','lt.role_create':'Cargo creado','lt.role_delete':'Cargo eliminado','lt.role_update':'Cargo actualizado','lt.member_role_add':'Cargo engadido','lt.member_role_remove':'Cargo retirado','lt.nickname_change':'Alcume cambiado','lt.antinuke':'Antinuke activado',
+ 'ld.message_create':'{user} en {channel}: {content}',
+ 'ld.message_delete':'{deleted_by} borrou unha mensaxe de {user} en {channel}: {content}',
+ 'ld.message_edit':'{user} editou unha mensaxe en {channel}: {before} → {after}',
+ 'ld.bulk_message_delete':'{deleted_by} borrou {count} mensaxes en {channel}',
+ 'ld.channel_nuke':'{by} nukeou a canle {channel}',
+ 'ld.reaction_add':'{user} reaccionou {emoji} en {channel}',
+ 'ld.reaction_remove':'{user} quitou a reacción {emoji} en {channel}',
+ 'ld.reaction_clear':'Quitáronse {count} reaccións en {channel}',
+ 'ld.thread_create':'{owner} creou o fío {name} en {parent}',
+ 'ld.thread_delete':'{deleted_by} borrou o fío {name} de {parent}',
+ 'ld.channel_create':'{created_by} creou a canle {name} ({kind})',
+ 'ld.channel_delete':'{deleted_by} borrou a canle {name} ({kind})',
+ 'ld.channel_update':'{updated_by} actualizou a canle {name} ({kind})',
+ 'ld.role_create':'{created_by} creou o cargo {role}',
+ 'ld.role_delete':'{deleted_by} borrou o cargo {role}',
+ 'ld.role_update':'{updated_by} actualizou o cargo {role}',
+ 'ld.member_role_add':'{by} engadiu o cargo {role} a {member}',
+ 'ld.member_role_remove':'{by} quitou o cargo {role} a {member}',
+ 'ld.nickname_change':'{by} cambiou o alcume de {member}: {before} → {after}',
+ 'ld.antinuke':'Antinuke activado: borrados: {deleted} | restaurados: {restored} | fallidos: {failed} | borradores: {deleters}'
+};
+
+var LOG_COLORS = {
   message_create:'#3ba55d', message_delete:'#ed4245', message_edit:'#f0b232', bulk_message_delete:'#c93a3d',
   channel_nuke:'#ff5d5d', reaction_add:'#eb459e', reaction_remove:'#d63c8c', reaction_clear:'#b83280',
   thread_create:'#00a8fc', thread_delete:'#0d7fa8', channel_create:'#57d6a0', channel_delete:'#e0343b',
   channel_update:'#d6a032', role_create:'#5865f2', role_delete:'#9b34f2', role_update:'#7c4de0',
   member_role_add:'#5865f2', member_role_remove:'#9440f2', nickname_change:'#f0b232', antinuke:'#ff5d5d'
 };
-const LOG_KEYS = Object.keys(LOG_COLORS);
+var LOG_KEYS = Object.keys(LOG_COLORS);
 
-const qs = new URLSearchParams(location.search);
-let TOKEN = qs.get('token') || localStorage.getItem('zeonine_token') || '';
+var qs = new URLSearchParams(location.search);
+var TOKEN = qs.get('token') || localStorage.getItem('zeonine_token') || '';
 if (qs.get('token')) localStorage.setItem('zeonine_token', TOKEN);
 
-let LANG = localStorage.getItem('zeonine_lang') || 'pt-BR';
+var LANG = localStorage.getItem('zeonine_lang') || 'pt-BR';
+if (LANG === 'en-GB') LANG = 'en';
 if (!LANG_NAMES[LANG]) LANG = 'pt-BR';
 
-let state = null;
-let activeTab = 'servers';
-let lastGuildIds = '';
-let logsInit = false;
-let logOffset = 0;
-let logTypeSel = '';
+var state = null, logsInit = false, logOffset = 0, logTotal = 0, logTypeSel = '', lastGuildIds = '', lastDaysKey = '';
 
 function t(key) {
   if (T[LANG] && T[LANG][key] != null) return T[LANG][key];
@@ -3620,467 +3824,333 @@ function t(key) {
   if (T['pt-BR'] && T['pt-BR'][key] != null) return T['pt-BR'][key];
   return key;
 }
-
+function tOrNull(key) { var v = t(key); return v === key ? null : v; }
 function $(id) { return document.getElementById(id); }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c];
   });
 }
 async function api(path, opts) {
-  let url = path;
-  if (TOKEN) url += (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
-  const res = await fetch(url, opts);
-  const raw = await res.text();
-  let data = null;
-  try { data = raw ? JSON.parse(raw) : {}; } catch (_) { data = { error: raw || 'Invalid server response' }; }
-  if (!res.ok) {
-    const detail = data && (data.error || data.message) ? (data.error || data.message) : ('HTTP request failed with status ' + res.status);
-    const code = data && data.code != null ? ' (Discord code ' + data.code + ')' : '';
-    throw new Error('HTTP ' + res.status + ': ' + detail + code);
-  }
-  return data;
+  opts = opts || {};
+  var headers = Object.assign({}, opts.headers || {});
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  if (TOKEN) headers['X-Zeonine-Token'] = TOKEN;
+  var res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
 }
 function fmtBytes(b) {
-  if (b == null) return '-';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let v = b, i = 0;
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
+  if (b == null) return '—';
+  var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+  while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return (b >= 100 || i === 0 ? Math.round(b) : b.toFixed(1)) + ' ' + u[i];
 }
 function fmtUptime(s) {
-  if (s == null) return '-';
-  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
-  if (d) return d + 'd ' + h + 'h ' + m + 'm';
+  s = Math.floor(s);
+  var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d) return d + 'd ' + h + 'h';
   if (h) return h + 'h ' + m + 'm';
   return m + 'm';
 }
-function diff(oldV, newV) {
-  return '<span class="old">' + esc(oldV == null || oldV === '' ? '(vazio)' : oldV) + '</span>' +
-         '<span class="arrow">→</span><span>' + esc(newV == null || newV === '' ? '(vazio)' : newV) + '</span>';
-}
-function contentBlock(textv) {
-  if (textv == null || textv === '') return '';
-  return '<div class="content">' + esc(textv) + '</div>';
-}
-function row(label, value) {
-  if (value == null || value === '') value = '-';
-  return '<div><span class="lab">' + esc(label) + ':</span> ' + esc(value) + '</div>';
-}
-
 function applyLang() {
   document.documentElement.lang = LANG;
   document.querySelectorAll('[data-i18n]').forEach(function (el) { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll('[data-i18n-ph]').forEach(function (el) { el.placeholder = t(el.dataset.i18nPh); });
-  $('tab-title').textContent = t('tab.' + activeTab);
 }
-
-function renderSidebar() {
-  if (!state || !state.bot) return;
-  $('bot-tag').textContent = state.bot.name || '-';
-  $('bot-latency').textContent = state.bot.latency_ms == null ? '-' : state.bot.latency_ms + ' ms';
-  $('bot-guilds').textContent = state.bot.guilds_count;
+function guildById(id) {
+  if (!state) return null;
+  for (var i = 0; i < state.guilds.length; i++) if (String(state.guilds[i].id) === String(id)) return state.guilds[i];
+  return null;
+}
+function guildChannels(guildId) {
+  var g = guildById(guildId);
+  if (!g) return [];
+  var out = [];
+  g.categories.forEach(function (cat) { out = out.concat(cat.channels); });
+  return out.sort(function (a, b) { return a.name.localeCompare(b.name); });
+}
+function channelName(guildId, channelId) {
+  var chs = guildChannels(guildId);
+  for (var i = 0; i < chs.length; i++) if (String(chs[i].id) === String(channelId)) return chs[i].name;
+  return null;
 }
 
 function renderServers() {
-  const box = $('servers-list');
-  if (!state || !state.guilds.length) {
-    box.innerHTML = '<div class="card"><div class="empty">' + esc(t('servers.empty')) + '</div></div>';
-    return;
-  }
-  let html = '<div class="grid">';
-  for (const g of state.guilds) {
-    let cats = '';
-    const sorted = g.categories.slice().sort(function (a, b) { return a.name.localeCompare(b.name); });
-    for (const cat of sorted) {
-      let chans = '';
-      const chs = cat.channels.slice().sort(function (a, b) { return a.name.localeCompare(b.name); });
-      for (const ch of chs) {
-        chans += '<span class="chan"><span class="k">' + esc(ch.kind) + '</span> ' + esc(ch.name) +
-                 (ch.id === g.rules_channel_id ? ' <span class="tag">' + esc(t('guild.rules')) + '</span>' : '') + '</span>';
-      }
-      cats += '<div class="cat-block"><div class="cat-name">' + esc(cat.name) + '</div><div class="chan-list">' + chans + '</div></div>';
-    }
-    html += '<div class="card">' +
-      '<div class="guild-head"><div class="guild-icon">' + (g.icon ? '<img src="' + esc(g.icon) + '" alt="">' : esc((g.name || '?')[0].toUpperCase())) + '</div>' +
-      '<div><div class="guild-name">' + esc(g.name) + '</div>' +
-      '<div class="guild-meta">ID ' + esc(g.id) + ' · ' + esc(g.member_count) + ' ' + esc(t('guild.members')) + ' · ' + esc(g.roles_count) + ' ' + esc(t('guild.roles')) + '</div></div></div>' +
-      cats + '</div>';
-  }
-  html += '</div>';
-  box.innerHTML = html;
-}
-
-function card(title, value, extra) {
-  return '<div class="card"><div class="stat-title">' + esc(title) + '</div><div class="stat-value">' + value + '</div>' + (extra || '') + '</div>';
+  var box = $('servers');
+  if (!state || !state.guilds.length) { box.className = 'empty'; box.textContent = t('servers.empty'); return; }
+  box.className = '';
+  box.innerHTML = state.guilds.map(function (g) {
+    var rulesName = g.rules_channel_id ? channelName(g.id, g.rules_channel_id) : null;
+    var sub = [
+      (g.member_count || 0) + ' ' + t('guild.members'),
+      (g.roles_count || 0) + ' ' + t('guild.roles'),
+      rulesName ? t('guild.rules') + ': #' + esc(rulesName) : t('guild.norules')
+    ].join(' · ');
+    var cats = g.categories.slice().sort(function (a, b) { return a.name.localeCompare(b.name); }).map(function (c) {
+      var chs = c.channels.slice().sort(function (a, b) { return a.name.localeCompare(b.name); })
+        .map(function (ch) { return esc(ch.name) + ' (' + esc(ch.kind) + ')'; }).join(', ');
+      return '<div class="cat"><b>' + esc(c.name) + '</b> — ' + chs + '</div>';
+    }).join('');
+    return '<div class="gcard"><div class="ghead">' + (g.icon ? '<img src="' + esc(g.icon) + '" alt="">' : '') +
+      '<div><div class="gname">' + esc(g.name) + '</div><div class="gsub">' + sub + '</div></div></div>' +
+      '<details><summary>' + t('guild.channels') + '</summary>' + cats + '</details></div>';
+  }).join('');
 }
 
 function renderSystem() {
-  const grid = $('system-grid');
-  if (!state || !state.system) { grid.innerHTML = ''; return; }
-  const s = state.system;
-  const diskPct = s.disk_total_bytes ? (s.disk_used_bytes / s.disk_total_bytes * 100) : null;
-  const gpu = s.gpu;
-  let gpuCard;
-  if (gpu) {
-    const vramPct = gpu.mem_total_mb ? (gpu.mem_used_mb / gpu.mem_total_mb * 100) : null;
-    gpuCard = card(t('system.gpu'), esc(gpu.name),
-      '<div class="bar' + (vramPct != null && vramPct > 85 ? ' red' : ' green') + '"><div style="width:' + (vramPct == null ? 0 : Math.min(100, vramPct)) + '%"></div></div>' +
-      '<div class="stat-sub">VRAM ' + fmtBytes(gpu.mem_used_mb * 1048576) + ' / ' + fmtBytes(gpu.mem_total_mb * 1048576) +
-      (gpu.utilization_pct != null ? ' · ' + t('system.usage') + ' ' + gpu.utilization_pct + '%' : '') + '</div>');
-  } else {
-    gpuCard = card(t('system.gpu'), esc(t('system.nogpu')), '<div class="stat-sub">' + esc(t('system.nogpu.sub')) + '</div>');
+  var s = (state && state.system) || {};
+  var items = [];
+  function kv(k, v, sub) {
+    items.push('<div class="kv"><div class="k">' + t(k) + '</div><div class="v">' + v + '</div>' + (sub ? '<div class="s">' + sub + '</div>' : '') + '</div>');
   }
-  grid.innerHTML =
-    card(t('system.disk'),
-      s.disk_used_bytes != null ? fmtBytes(s.disk_used_bytes) + ' ' + t('system.used') : '-',
-      '<div class="bar' + (diskPct != null && diskPct > 85 ? ' red' : '') + '"><div style="width:' + (diskPct == null ? 0 : Math.min(100, diskPct)) + '%"></div></div>' +
-      '<div class="stat-sub">' + esc(t('system.free')) + ' ' + fmtBytes(s.disk_free_bytes) + ' · ' + esc(t('system.total')) + ' ' + fmtBytes(s.disk_total_bytes) + '</div>') +
-    card(t('system.cpu'),
-      esc(s.cpu_name || '-'),
-      '<div class="bar"><div style="width:' + (s.cpu_usage_pct == null ? 0 : Math.min(100, s.cpu_usage_pct)) + '%"></div></div>' +
-      '<div class="stat-sub">' + esc(s.cpu_cores || '-') + ' ' + esc(t('system.cores')) + ' · ' + esc(t('system.usage')) + ' ' + (s.cpu_usage_pct == null ? esc(t('system.installpsutil')) : s.cpu_usage_pct + '%') + '</div>') +
-    gpuCard +
-    card(t('system.os'), esc(s.os_name + ' ' + s.os_release), '<div class="stat-sub">' + esc(s.os_version || '') + '</div>') +
-    card(t('system.kernel'), esc(s.kernel || '-'), '<div class="stat-sub">' + esc(s.kernel_version || '') + '</div>') +
-    card(t('system.env'),
-      esc('Python ' + s.python),
-      '<div class="stat-sub">' + esc(s.arch || '-') + '<br>' + esc(t('system.uptime.sys')) + ': ' + fmtUptime(s.uptime_s) +
-      '<br>' + esc(t('system.uptime.bot')) + ': ' + fmtUptime(s.bot_uptime_s) + '</div>');
+  kv('system.os', esc(s.os_name || '—'), esc(s.os_version || ''));
+  kv('system.kernel', esc(s.kernel || '—'), esc(s.arch || ''));
+  kv('system.env', esc(s.python ? 'Python ' + s.python : (s.arch || '—')), esc(s.arch || ''));
+  kv('system.cpu', esc(s.cpu_name || '—'), (s.cpu_cores || '?') + ' ' + t('system.cores') + (s.cpu_usage_pct != null ? ' · ' + s.cpu_usage_pct + '% ' + t('system.usage') : ''));
+  var g = s.gpu;
+  kv('system.gpu', g ? esc(g.name) : t('system.nogpu'),
+    g ? Math.round(g.mem_used_mb) + '/' + Math.round(g.mem_total_mb) + ' MB' + (g.utilization_pct != null ? ' · ' + g.utilization_pct + '%' : '') : t('system.nogpu.sub'));
+  kv('system.disk', s.disk_used_bytes != null && s.disk_total_bytes != null ? fmtBytes(s.disk_used_bytes) + ' ' + t('system.used') + ' / ' + fmtBytes(s.disk_total_bytes) : '—',
+    s.disk_free_bytes != null ? t('system.free') + ' ' + fmtBytes(s.disk_free_bytes) : '');
+  kv('system.uptime.sys', s.uptime_s != null ? fmtUptime(s.uptime_s) : '—', '');
+  kv('system.uptime.bot', s.bot_uptime_s != null ? fmtUptime(s.bot_uptime_s) : '—', '');
+  $('system').innerHTML = items.join('');
 }
 
 function renderModelStatus() {
-  if (!state || !state.model) return;
-  const m = state.model;
-  const badge = $('model-badge');
-  badge.className = 'badge';
-  if (m.state === 'loaded') { badge.classList.add('green'); badge.textContent = t('model.loaded'); }
-  else if (m.state === 'installing') { badge.classList.add('yellow'); badge.textContent = t('model.installing'); }
-  else if (m.state === 'error') { badge.classList.add('red'); badge.textContent = t('model.error'); }
-  else { badge.textContent = t('model.notloaded'); }
-  $('model-device').textContent = (m.model_id ? m.model_id : '') + (m.device ? ' · ' + m.device : '');
-  $('model-error').textContent = m.error ? m.error : '';
-  if (document.activeElement !== $('model-id') && !$('model-id').value) {
-    $('model-id').value = state.settings ? state.settings.local_model_id : '';
-  }
-}
-
-function guildChannels(guildId) {
-  if (!state) return [];
-  const g = state.guilds.filter(function (x) { return String(x.id) === String(guildId); })[0];
-  if (!g) return [];
-  const out = [];
-  for (const cat of g.categories) {
-    for (const ch of cat.channels) {
-      if (ch.kind === 'text' || ch.kind === 'news' || ch.kind === 'thread') out.push(ch);
-    }
-  }
-  out.sort(function (a, b) { return a.name.localeCompare(b.name); });
-  return out;
+  var m = (state && state.model) || {};
+  var st = m.state || 'not_loaded';
+  var html = '<span class="state ' + esc(st) + '">' + esc(t('model.' + st)) + '</span> <b>' + esc(m.model_id || '') + '</b>';
+  if (m.device) html += ' · ' + esc(m.device);
+  if (m.kind === 'decision') html += ' · ' + t('model.kind.decision');
+  else if (m.kind === 'text') html += ' · ' + t('model.kind.text');
+  if (m.error) html += '<div class="msg err">' + esc(m.error) + '</div>';
+  $('model-status').innerHTML = html;
 }
 
 function populateGuildSelects() {
-  if (!state) return;
-  const rulesGuild = $('rules-guild');
-  const logGuild = $('log-guild');
-  const currentRules = rulesGuild.value;
-  const currentLog = logGuild.value;
-  let html = '';
-  for (const g of state.guilds) html += '<option value="' + esc(g.id) + '">' + esc(g.name) + '</option>';
-  rulesGuild.innerHTML = html || '<option value="">-</option>';
-  logGuild.innerHTML = html || '<option value="">-</option>';
-  if (currentRules && state.guilds.some(function (g) { return String(g.id) === currentRules; })) rulesGuild.value = currentRules;
-  if (currentLog && state.guilds.some(function (g) { return String(g.id) === currentLog; })) logGuild.value = currentLog;
+  var ids = state.guilds.map(function (g) { return g.id; }).join(',');
+  if (ids === lastGuildIds) return;
+  lastGuildIds = ids;
+  ['rules-guild', 'log-guild'].forEach(function (id) {
+    var sel = $(id);
+    var cur = sel.value;
+    sel.innerHTML = state.guilds.map(function (g) { return '<option value="' + esc(g.id) + '">' + esc(g.name) + '</option>'; }).join('') ||
+      '<option value="">' + t('logs.noguild') + '</option>';
+    if (cur && state.guilds.some(function (g) { return String(g.id) === cur; })) sel.value = cur;
+    else if (state.guilds.length) sel.value = state.guilds[0].id;
+  });
   populateRulesChannels();
-  updateRulesCurrent();
 }
 
 function populateRulesChannels() {
-  const guildId = $('rules-guild').value;
-  const sel = $('rules-channel');
-  const current = sel.value;
-  let html = '<option value="">' + esc(t('settings.rules.none')) + '</option>';
-  const rulesId = state && state.settings ? state.settings.rules_channels[guildId] : null;
-  for (const ch of guildChannels(guildId)) {
-    html += '<option value="' + esc(ch.id) + '"' + (String(rulesId) === String(ch.id) ? ' selected' : '') + '>#' + esc(ch.name) + '</option>';
-  }
-  sel.innerHTML = html;
-  if (current) sel.value = current;
+  var g = guildById($('rules-guild').value);
+  var sel = $('rules-channel');
+  var options = ['<option value="">' + t('settings.rules.none') + '</option>'];
+  if (g) guildChannels(g.id).forEach(function (ch) {
+    options.push('<option value="' + esc(ch.id) + '">' + esc(ch.name) + ' (' + esc(ch.kind) + ')</option>');
+  });
+  sel.innerHTML = options.join('');
+  if (g && g.rules_channel_id) sel.value = String(g.rules_channel_id);
 }
 
 function updateRulesCurrent() {
-  const guildId = $('rules-guild').value;
-  const box = $('rules-current');
-  if (!state || !guildId) { box.textContent = ''; box.className = 'msg'; return; }
-  const rulesId = state.settings.rules_channels[guildId];
-  if (!rulesId) {
-    box.textContent = t('settings.rules.msg.none');
-    box.className = 'msg error';
-    return;
-  }
-  const ch = guildChannels(guildId).filter(function (c) { return String(c.id) === String(rulesId); })[0];
-  box.textContent = ch ? (t('settings.rules.current') + ': #' + ch.name) : (t('settings.rules.current') + ': ID ' + rulesId);
-  box.className = 'msg ok';
+  var g = guildById($('rules-guild').value);
+  var box = $('rules-current');
+  if (!g) { box.textContent = ''; return; }
+  var name = g.rules_channel_id ? channelName(g.id, g.rules_channel_id) : null;
+  box.textContent = name ? t('settings.rules.current') + ': #' + name : t('settings.rules.msg.none');
 }
 
 function populateLogTypes() {
-  const sel = $('log-type');
-  const keys = LOG_KEYS.slice().sort(function (a, b) { return t('lt.' + a).localeCompare(t('lt.' + b)); });
-  let html = '<option value="">' + esc(t('logs.all')) + '</option>';
-  for (const k of keys) html += '<option value="' + k + '"' + (k === logTypeSel ? ' selected' : '') + '>' + esc(t('lt.' + k)) + '</option>';
-  sel.innerHTML = html;
+  var sel = $('log-type');
+  var keys = LOG_KEYS.slice().sort(function (a, b) { return t('lt.' + a).localeCompare(t('lt.' + b)); });
+  sel.innerHTML = ['<option value="">' + t('logs.all') + '</option>'].concat(keys.map(function (k) {
+    return '<option value="' + k + '">' + esc(t('lt.' + k)) + '</option>';
+  })).join('');
+  sel.value = logTypeSel || '';
+}
+
+function populateLogDays(days, current) {
+  var key = (days || []).join(',');
+  if (key !== lastDaysKey) {
+    lastDaysKey = key;
+    $('log-day').innerHTML = days.map(function (d) { return '<option value="' + esc(d) + '">' + esc(d) + '</option>'; }).join('');
+  }
+  if (current) $('log-day').value = current;
 }
 
 function renderEntry(e) {
-  const color = LOG_COLORS[e.type] || '#8b93a5';
-  const label = t('lt.' + e.type);
-  let body = '';
-  const by = e.deleted_by || e.created_by || e.updated_by || e.by;
-  switch (e.type) {
-    case 'message_create':
-      body = row('Autor', e.user) + row('Canal', e.channel) + contentBlock(e.content) +
-        (e.attachments && e.attachments.length ? row('Anexos', e.attachments.map(function (a) { return a.name + (a.url ? ' (link salvo)' : ''); }).join(', ')) : '');
-      break;
-    case 'message_delete':
-      body = row('Autor', e.user) + row('Canal', e.channel) + contentBlock(e.content) +
-        (e.attachments && e.attachments.length ? row('Anexos', e.attachments.join(', ')) : '') +
-        row('Deletada por', by || 'desconhecido');
-      break;
-    case 'message_edit':
-      body = row('Autor', e.user) + row('Canal', e.channel) +
-        '<div><span class="lab">Antes:</span></div><div class="content old">' + esc(e.before || '(vazio)') + '</div>' +
-        '<div><span class="lab">Depois:</span></div><div class="content">' + esc(e.after || '(vazio)') + '</div>';
-      break;
-    case 'bulk_message_delete':
-      body = row('Canal', e.channel) + row('Mensagens', e.count) + row('Deletadas por', by || 'desconhecido') +
-        (e.messages || []).slice(0, 25).map(function (m) {
-          return '<div class="content">' + esc(m.user) + ': ' + esc(m.content || '(sem texto / só anexo)') + '</div>';
-        }).join('') +
-        ((e.messages || []).length > 25 ? '<div class="mini">e mais ' + (e.messages.length - 25) + ' mensagens...</div>' : '');
-      break;
-    case 'channel_nuke':
-      body = row('Canal', e.channel) + row('Nukado por', e.by);
-      break;
-    case 'reaction_add':
-    case 'reaction_remove':
-      body = row(e.type === 'reaction_add' ? 'Adicionada por' : 'Removida por', e.user) + row('Reação', e.emoji) +
-        row('Canal', e.channel) + row('Mensagem de', e.message_author) + contentBlock(e.message_preview);
-      break;
-    case 'reaction_clear':
-      body = row('Canal', e.channel) + row('Reações removidas', e.count) + row('Mensagem de', e.message_author) + contentBlock(e.message_preview);
-      break;
-    case 'thread_create':
-      body = row('Tópico', e.name) + row('Canal pai', e.parent) + row('Criado por', e.owner);
-      break;
-    case 'thread_delete':
-      body = row('Tópico', e.name) + row('Canal pai', e.parent) + row('Apagado por', by || 'desconhecido');
-      break;
-    case 'channel_create':
-      body = row('Canal', e.name) + row('Tipo', e.kind) + row('Categoria', e.category || 'sem categoria') + row('Criado por', by || 'desconhecido');
-      break;
-    case 'channel_delete':
-      body = row('Canal', e.name) + row('Tipo', e.kind) + row('Categoria', e.category || 'sem categoria') + row('Deletado por', by || 'desconhecido') +
-        (e.topic ? contentBlock(e.topic) : '');
-      break;
-    case 'channel_update': {
-      const c = e.changes || {};
-      let parts = [];
-      if (c.name) parts.push('Nome: ' + diff(c.name[0], c.name[1]));
-      if (c.topic) parts.push('Tópico: ' + diff(c.topic[0], c.topic[1]));
-      body = row('Canal', e.name + ' (' + (e.kind || '?') + ')') + row('Atualizado por', by || 'desconhecido') +
-        parts.map(function (p) { return '<div>' + p + '</div>'; }).join('');
-      break;
-    }
-    case 'role_create':
-      body = row('Cargo', e.role) + row('Criado por', by || 'desconhecido');
-      break;
-    case 'role_delete':
-      body = row('Cargo', e.role) + row('Deletado por', by || 'desconhecido');
-      break;
-    case 'role_update': {
-      const c = e.changes || {};
-      let parts = [];
-      if (c.name) parts.push('Nome: ' + diff(c.name[0], c.name[1]));
-      if (c.color) parts.push('Cor: ' + diff(c.color[0], c.color[1]));
-      if (c.mentionable) parts.push('Mencionável: ' + diff(c.mentionable[0], c.mentionable[1]));
-      if (c.hoisted) parts.push('Separado: ' + diff(c.hoisted[0], c.hoisted[1]));
-      if (c.permissions_added && c.permissions_added.length) parts.push('Permissões adicionadas: ' + c.permissions_added.join(', '));
-      if (c.permissions_removed && c.permissions_removed.length) parts.push('Permissões removidas: ' + c.permissions_removed.join(', '));
-      body = row('Cargo', e.role) + row('Atualizado por', by || 'desconhecido') +
-        parts.map(function (p) { return '<div>' + p + '</div>'; }).join('');
-      break;
-    }
-    case 'member_role_add':
-      body = row('Membro', e.member) + row('Cargo', e.role) + row('Atribuído por', by || 'desconhecido');
-      break;
-    case 'member_role_remove':
-      body = row('Membro', e.member) + row('Cargo', e.role) + row('Retirado por', by || 'desconhecido');
-      break;
-    case 'nickname_change':
-      body = row('Membro', e.member) + '<div><span class="lab">Nickname:</span> ' + diff(e.before, e.after) + '</div>' + row('Alterado por', by || 'o próprio membro');
-      break;
-    case 'antinuke':
-      body = row('Canais deletados', (e.deleted || []).join(', ') || '-') +
-        row('Restaurados', (e.restored || []).join(', ') || 'nenhum') +
-        row('Falharam', (e.failed || []).join(', ') || 'nenhum') +
-        row('Deletores', (e.deleters || []).join(', ') || 'desconhecidos');
-      break;
-    default: {
-      const skip = ['ts', 'iso', 'type'];
-      let parts = [];
-      for (const k of Object.keys(e)) {
-        if (skip.indexOf(k) >= 0) continue;
-        parts.push(row(k, typeof e[k] === 'object' ? JSON.stringify(e[k]) : e[k]));
-      }
-      body = parts.join('');
-    }
+  var color = LOG_COLORS[e.type] || '#5865f2';
+  var tmpl = tOrNull('ld.' + e.type);
+  var desc = '';
+  if (tmpl) {
+    desc = tmpl.replace(/\{(\w+)\}/g, function (m, k) {
+      var v = e[k];
+      if (v == null) return '—';
+      if (Array.isArray(v)) return v.length ? esc(v.join(', ')) : '—';
+      if (typeof v === 'object') return esc(JSON.stringify(v));
+      return esc(String(v));
+    });
+  } else if (e.content != null) {
+    desc = esc(String(e.content));
   }
-  return '<div class="log-entry" style="--tc:' + color + '">' +
-    '<div class="log-head"><span class="log-type">' + esc(label) + '</span><span class="log-time">' + esc(e.iso || '') + '</span></div>' +
-    '<div class="log-body">' + body + '</div></div>';
+  return '<div class="entry" style="border-left-color:' + color + '">' +
+    '<div class="top"><span class="badge" style="background:' + color + '">' + esc(t('lt.' + e.type)) + '</span>' +
+    '<time>' + esc(e.iso || '') + '</time></div>' +
+    (desc ? '<div class="desc">' + desc + '</div>' : '') +
+    '<details><summary>' + t('logs.raw') + '</summary><pre>' + esc(JSON.stringify(e, null, 1)) + '</pre></details></div>';
 }
 
 async function loadLogs(reset) {
-  const guildId = $('log-guild').value;
-  const list = $('log-list');
-  if (!guildId) { list.innerHTML = '<div class="empty">' + esc(t('logs.noguild')) + '</div>'; return; }
-  if (reset) { logOffset = 0; list.innerHTML = ''; }
-  const params = new URLSearchParams();
-  params.set('guild_id', guildId);
-  if ($('log-type').value) params.set('type', $('log-type').value);
-  if ($('log-day').value) params.set('day', $('log-day').value);
-  if ($('log-search').value.trim()) params.set('q', $('log-search').value.trim());
-  params.set('offset', logOffset);
-  params.set('limit', '100');
-  let data;
+  var gid = $('log-guild').value;
+  if (!gid) { $('log-list').innerHTML = ''; $('log-count').textContent = ''; $('log-more').disabled = true; return; }
+  if (reset) { logOffset = 0; $('log-list').innerHTML = ''; }
   try {
-    data = await api('/api/logs?' + params.toString());
+    var p = new URLSearchParams({ guild_id: gid, offset: String(logOffset), limit: '50' });
+    if (logTypeSel) p.set('type', logTypeSel);
+    if ($('log-day').value) p.set('day', $('log-day').value);
+    var q = $('log-search').value.trim();
+    if (q) p.set('q', q);
+    var data = await api('/api/logs?' + p.toString());
+    populateLogDays(data.days || [], data.day);
+    var list = data.entries || [];
+    logTotal = data.total || 0;
+    var box = $('log-list');
+    if (!list.length && !logOffset) {
+      box.innerHTML = '<div class="empty">' + t('logs.empty') + '</div>';
+    } else {
+      box.innerHTML += list.map(renderEntry).join('');
+    }
+    logOffset += list.length;
+    var shown = box.children.length;
+    $('log-count').textContent = logTotal ? (logTotal + ' ' + t('logs.total') + ' · ' + shown + ' ' + t('logs.shown')) : '';
+    $('log-more').disabled = logOffset >= logTotal;
   } catch (err) {
-    list.innerHTML = '<div class="empty">' + esc(t('logs.loaderr')) + ' ' + esc(err.message) + '</div>';
-    return;
+    $('log-list').innerHTML = '<div class="empty">' + t('logs.loaderr') + ' ' + esc(err.message) + '</div>';
   }
-  const daySel = $('log-day');
-  const currentDay = daySel.value || data.day || '';
-  let html = '';
-  for (const d of data.days) html += '<option value="' + esc(d) + '"' + (d === currentDay ? ' selected' : '') + '>' + esc(d) + '</option>';
-  daySel.innerHTML = html || '<option value="">-</option>';
-  if (!data.entries.length && logOffset === 0) {
-    list.innerHTML = '<div class="empty">' + esc(t('logs.empty')) + '</div>';
-  } else {
-    list.insertAdjacentHTML('beforeend', data.entries.map(renderEntry).join(''));
-  }
-  logOffset += data.entries.length;
-  $('log-stats').textContent = t('logs.day') + ' ' + (data.day || '-') + ' · ' + logOffset + ' ' + t('logs.of') + ' ' + data.total + ' ' + t('logs.shown');
-  $('log-more').style.display = logOffset < data.total ? 'block' : 'none';
+}
+
+function renderAll() {
+  renderServers();
+  renderSystem();
+  renderModelStatus();
+  populateGuildSelects();
+  updateRulesCurrent();
+  if (state && !$('model-input').value) $('model-input').value = state.settings.local_model_id || '';
 }
 
 async function fetchState() {
   try {
     state = await api('/api/state');
-    renderSidebar();
-    const ids = state.guilds.map(function (g) { return g.id; }).join(',');
-    if (ids !== lastGuildIds) { populateGuildSelects(); lastGuildIds = ids; }
-    if (activeTab === 'servers') renderServers();
-    if (activeTab === 'system') renderSystem();
-    renderModelStatus();
-    $('updated').textContent = t('updated.prefix') + ' ' + new Date().toLocaleTimeString(LANG);
+    var u = $('updated');
+    u.className = '';
+    u.textContent = t('updated.prefix') + ' ' + new Date().toLocaleTimeString();
+    var b = state.bot || {};
+    $('bot-line').textContent = (b.name || '') + (b.latency_ms != null ? ' · ' + b.latency_ms + ' ms' : '') + ' · ' + (b.guilds_count || 0);
+    renderAll();
   } catch (err) {
-    $('updated').textContent = t('updated.error') + ' (' + esc(err.message) + ')';
+    var u2 = $('updated');
+    u2.className = 'err';
+    u2.textContent = t('updated.error');
   }
 }
 
 function switchTab(name) {
-  activeTab = name;
   document.querySelectorAll('.nav-btn').forEach(function (b) { b.classList.toggle('active', b.dataset.tab === name); });
-  document.querySelectorAll('.tab').forEach(function (tEl) { tEl.classList.toggle('active', tEl.id === 'tab-' + name); });
-  $('tab-title').textContent = t('tab.' + name);
-  if (name === 'servers') renderServers();
-  if (name === 'system') renderSystem();
-  if (name === 'logs' && !logsInit) { logsInit = true; loadLogs(true); }
-}
-
-function populateLang() {
-  const sel = $('lang');
-  let html = '';
-  for (const k of Object.keys(LANG_NAMES)) html += '<option value="' + k + '"' + (k === LANG ? ' selected' : '') + '>' + esc(LANG_NAMES[k]) + '</option>';
-  sel.innerHTML = html;
+  document.querySelectorAll('.tab').forEach(function (el) { el.classList.toggle('active', el.id === 'tab-' + name); });
+  if (name === 'logs' && !logsInit) { logsInit = true; populateLogTypes(); loadLogs(true); }
 }
 
 document.querySelectorAll('.nav-btn').forEach(function (b) {
   b.addEventListener('click', function () { switchTab(b.dataset.tab); });
 });
+
 $('lang').addEventListener('change', function () {
-  LANG = $('lang').value;
+  LANG = this.value;
   localStorage.setItem('zeonine_lang', LANG);
   applyLang();
-  populateLogTypes();
-  populateRulesChannels();
-  updateRulesCurrent();
-  renderServers();
-  renderSystem();
-  if (logsInit) loadLogs(true);
+  renderAll();
+  if (logsInit) { populateLogTypes(); loadLogs(true); }
 });
+
 $('rules-guild').addEventListener('change', function () { populateRulesChannels(); updateRulesCurrent(); });
+
 $('rules-save').addEventListener('click', async function () {
-  const guildId = $('rules-guild').value;
-  const channelId = $('rules-channel').value;
-  const box = $('rules-current');
-  if (!guildId) return;
+  var msg = $('rules-msg');
   try {
-    const res = await api('/api/rules-channel', {
+    var data = await api('/api/rules-channel', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      // Keep Discord snowflake IDs as strings; JavaScript Number cannot
-      // represent every 64-bit ID exactly.
-      body: JSON.stringify({ guild_id: guildId, channel_id: channelId || '0' })
+      body: JSON.stringify({ guild_id: $('rules-guild').value, channel_id: $('rules-channel').value || 0 })
     });
-    if (res.ok) {
-      box.textContent = t('settings.rules.saved') + ' ' + (res.rules_chars != null ? res.rules_chars + ' ' + t('settings.rules.chars') : '');
-      box.className = 'msg ok';
-      fetchState();
-    } else {
-      box.textContent = t('settings.rules.err') + ' ' + (res.error || 'falha ao salvar');
-      box.className = 'msg error';
-    }
+    if (!data.ok) throw new Error(data.error || 'error');
+    msg.className = 'msg ok';
+    msg.textContent = t('settings.rules.saved') + ' ' + data.rules_chars + ' ' + t('settings.rules.chars');
   } catch (err) {
-    box.textContent = t('settings.rules.err') + ' ' + err.message;
-    box.className = 'msg error';
+    msg.className = 'msg err';
+    msg.textContent = t('settings.rules.err') + ' ' + err.message;
   }
 });
+
 $('model-install').addEventListener('click', async function () {
-  const modelId = $('model-id').value.trim();
-  const box = $('model-error');
-  if (!modelId) { box.textContent = t('model.needid'); return; }
-  if (!confirm('Install model "' + modelId + '" from Hugging Face? It replaces the current model.')) return;
+  var note = $('ai-note');
+  var id = $('model-input').value.trim();
+  if (!id) { note.className = 'msg err'; note.textContent = t('model.needid'); return; }
+  if (id.indexOf('/') < 0) { note.className = 'msg err'; note.textContent = t('model.invalid'); return; }
   try {
-    const res = await api('/api/model', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model_id: modelId })
-    });
-    if (res.ok) {
-      box.className = 'msg';
-      box.textContent = t('model.started');
-      fetchState();
-    } else {
-      box.className = 'msg error';
-      box.textContent = t('model.invalid');
-    }
+    await api('/api/model', { method: 'POST', body: JSON.stringify({ model_id: id }) });
+    note.className = 'msg ok';
+    note.textContent = t('model.started');
+    fetchState();
   } catch (err) {
-    box.className = 'msg error';
-    box.textContent = t('settings.rules.err') + ' ' + err.message;
+    note.className = 'msg err';
+    note.textContent = t('ai.err') + ' ' + err.message;
   }
 });
-$('log-guild').addEventListener('change', function () { loadLogs(true); });
-$('log-type').addEventListener('change', function () { logTypeSel = $('log-type').value; loadLogs(true); });
+
+$('ai-kill').addEventListener('click', async function () {
+  if (!confirm(t('ai.kill.confirm'))) return;
+  var note = $('ai-note');
+  try {
+    await api('/api/ai/kill', { method: 'POST' });
+    note.className = 'msg ok';
+    note.textContent = t('ai.kill.note');
+    fetchState();
+  } catch (err) {
+    note.className = 'msg err';
+    note.textContent = t('ai.err') + ' ' + err.message;
+  }
+});
+
+$('ai-reload').addEventListener('click', async function () {
+  var note = $('ai-note');
+  try {
+    await api('/api/ai/reload', { method: 'POST' });
+    note.className = 'msg ok';
+    note.textContent = t('ai.reload.note');
+    fetchState();
+  } catch (err) {
+    note.className = 'msg err';
+    note.textContent = t('ai.err') + ' ' + err.message;
+  }
+});
+
+$('log-guild').addEventListener('change', function () { lastDaysKey = ''; loadLogs(true); });
+$('log-type').addEventListener('change', function () { logTypeSel = this.value; loadLogs(true); });
 $('log-day').addEventListener('change', function () { loadLogs(true); });
 $('log-search').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') loadLogs(true); });
 $('log-refresh').addEventListener('click', function () { loadLogs(true); });
 $('log-more').addEventListener('click', function () { loadLogs(false); });
 
-populateLang();
+(function () {
+  var sel = $('lang');
+  sel.innerHTML = Object.keys(LANG_NAMES).map(function (code) {
+    return '<option value="' + code + '"' + (code === LANG ? ' selected' : '') + '>' + LANG_NAMES[code] + '</option>';
+  }).join('');
+})();
+
 applyLang();
-populateLogTypes();
 fetchState();
 setInterval(fetchState, 5000);
 </script>
